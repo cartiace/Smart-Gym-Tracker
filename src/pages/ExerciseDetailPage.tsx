@@ -1,0 +1,310 @@
+import React, { useMemo, useState } from 'react';
+import { ArrowLeft, Sliders, Trophy, TrendingUp, History as HistoryIcon, Target } from 'lucide-react';
+import { Card, Button, Badge, EmptyState } from '../components/ui/primitives';
+import { ExerciseSettingsModal } from '../components/workout/ExerciseSettingsModal';
+import { ExerciseVolumeChart, RepsProgressionChart, WeightProgressionChart } from '../components/analytics/Charts';
+import { useAppStore } from '../store/useAppStore';
+import { computeExerciseSummaries } from '../lib/analytics-engine';
+import {
+  formatDateTime,
+  formatSetsInline,
+  formatTargetPattern,
+  formatVolume,
+  formatWeight,
+} from '../lib/utils';
+
+export const ExerciseDetailPage: React.FC = () => {
+  const {
+    selectedExerciseId,
+    exercises,
+    preferences,
+    progressionSettings,
+    progressionHistory,
+    personalRecords,
+    sessions,
+    completedExercises,
+    completedSets,
+    navigate,
+  } = useAppStore();
+
+  const unit = preferences?.weight_unit ?? 'kg';
+  const [settingsModal, setSettingsModal] = useState<{ open: boolean; tab: 'settings' | 'override' }>({
+    open: false,
+    tab: 'settings',
+  });
+
+  const exercise = exercises.find((e) => e.id === selectedExerciseId) ?? null;
+  const prog = progressionSettings.find((p) => p.exercise_id === selectedExerciseId) ?? null;
+
+  const summary = useMemo(() => {
+    if (!selectedExerciseId) return null;
+    const all = computeExerciseSummaries(
+      { sessions, completedExercises, completedSets, personalRecords, exercises },
+      'all'
+    );
+    return all.find((s) => s.exerciseId === selectedExerciseId) ?? null;
+  }, [selectedExerciseId, sessions, completedExercises, completedSets, personalRecords, exercises]);
+
+  const historyTimeline = useMemo(() => {
+    if (!selectedExerciseId) return [];
+    const sessMap = new Map(sessions.map((s) => [s.id, s]));
+    return completedExercises
+      .filter((ce) => ce.exercise_id === selectedExerciseId && ce.status !== 'skipped')
+      .map((ce) => {
+        const s = sessMap.get(ce.session_id);
+        if (!s || s.status !== 'completed') return null;
+        const sets = completedSets
+          .filter((st) => st.completed_exercise_id === ce.id && !st.is_warmup)
+          .sort((a, b) => a.set_number - b.set_number);
+        if (sets.length === 0) return null;
+        return { ce, session: s, sets };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => new Date(b.session.completed_at ?? 0).getTime() - new Date(a.session.completed_at ?? 0).getTime());
+  }, [selectedExerciseId, completedExercises, completedSets, sessions]);
+
+  const progEvents = useMemo(
+    () =>
+      progressionHistory
+        .filter((h) => h.exercise_id === selectedExerciseId)
+        .sort((a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime()),
+    [progressionHistory, selectedExerciseId]
+  );
+
+  if (!exercise) {
+    return (
+      <EmptyState
+        icon={<HistoryIcon className="h-6 w-6" />}
+        title="Exercise not selected"
+        description="Pick an exercise from your library or workouts to inspect its progression history."
+        action={<Button onClick={() => navigate('library')}>Open Library</Button>}
+      />
+    );
+  }
+
+  const targetW = prog?.current_target_weight_kg ?? prog?.starting_weight_kg;
+  const targetR = prog?.current_target_reps ?? prog?.min_reps ?? 8;
+  const defaultSets = prog?.default_sets ?? 3;
+  const exPrs = personalRecords.filter((p) => p.exercise_id === exercise.id);
+
+  const bestWeight = exPrs.filter((p) => p.record_type === 'max_weight').sort((a, b) => b.value - a.value)[0];
+  const bestReps = exPrs.filter((p) => p.record_type === 'max_reps').sort((a, b) => b.value - a.value)[0];
+  const best1Rm = exPrs.filter((p) => p.record_type === 'estimated_1rm').sort((a, b) => b.value - a.value)[0];
+  const bestVol = exPrs.filter((p) => p.record_type === 'max_volume').sort((a, b) => b.value - a.value)[0];
+
+  return (
+    <div className="space-y-6 animate-fade-up">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <button
+            type="button"
+            onClick={() => navigate('library')}
+            aria-label="Back to library"
+            className="h-10 w-10 rounded-xl bg-[var(--surface)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer shrink-0 mt-0.5"
+          >
+            <ArrowLeft className="h-4.5 w-4.5" />
+          </button>
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="font-display text-2xl font-bold text-[var(--text)]">{exercise.name}</h1>
+              {exercise.is_custom && <Badge variant="accent">Custom</Badge>}
+            </div>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              {exercise.primary_muscle_group}
+              {exercise.secondary_muscle_groups.length > 0 && ` • ${exercise.secondary_muscle_groups.join(', ')}`}
+              {' • '}
+              {exercise.equipment_type}
+            </p>
+          </div>
+        </div>
+        <div className="flex gap-2 shrink-0">
+          <Button variant="secondary" size="sm" onClick={() => setSettingsModal({ open: true, tab: 'override' })}>
+            <Target className="h-4 w-4" /> Override Target
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setSettingsModal({ open: true, tab: 'settings' })}>
+            <Sliders className="h-4 w-4" /> Rules
+          </Button>
+        </div>
+      </div>
+
+      {/* Next Workout Target Card */}
+      <Card className="p-5 bg-gradient-to-br from-[#161c0c] via-[var(--surface)] to-[var(--surface)] border-[rgba(200,241,53,0.28)]">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Badge variant="accent">Next Workout Target</Badge>
+              {prog?.manual_override && <Badge variant="warning">Manual Override</Badge>}
+              {prog && !prog.enabled && <Badge variant="muted">Auto-Progression Off</Badge>}
+            </div>
+            <div className="font-display text-2xl font-bold text-[var(--text)] tabular-nums mt-1">
+              {targetW !== null && targetW !== undefined
+                ? formatTargetPattern(targetW, targetR, defaultSets, unit)
+                : `Not started (${defaultSets} sets × ${targetR} reps)`}
+            </div>
+            <p className="text-xs text-[var(--text-muted)] max-w-xl">
+              {prog?.last_recommendation_reason ||
+                `Range: ${prog?.min_reps ?? 8}–${prog?.max_reps ?? 12} reps • Step: +${formatWeight(prog?.weight_increment_kg ?? 2.5, unit)} when all prescribed sets hit ${prog?.max_reps ?? 12}.`}
+            </p>
+          </div>
+          {summary && (
+            <Badge
+              variant={
+                summary.status === 'new_pr'
+                  ? 'accent'
+                  : summary.status === 'improving'
+                  ? 'success'
+                  : summary.status === 'declining'
+                  ? 'danger'
+                  : 'info'
+              }
+            >
+              <TrendingUp className="h-3.5 w-3.5" /> {summary.status.replace('_', ' ').toUpperCase()}
+            </Badge>
+          )}
+        </div>
+      </Card>
+
+      {/* Personal Bests Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {[
+          { label: 'Highest Weight', val: bestWeight ? formatWeight(bestWeight.value, unit) : '—' },
+          { label: 'Highest Reps', val: bestReps ? `${bestReps.value} reps` : '—' },
+          { label: 'Est. 1RM', val: best1Rm ? formatWeight(best1Rm.value, unit) : '—' },
+          { label: 'Best Volume', val: bestVol ? formatVolume(bestVol.value, unit) : '—' },
+        ].map((item) => (
+          <Card key={item.label} className="p-4">
+            <div className="flex items-center justify-between text-[var(--text-dim)]">
+              <span className="text-[10px] font-bold uppercase tracking-wider">{item.label}</span>
+              <Trophy className="h-3.5 w-3.5 text-[var(--accent)]" />
+            </div>
+            <div className="font-display text-xl font-bold tabular-nums text-[var(--text)] mt-1.5">
+              {item.val}
+            </div>
+          </Card>
+        ))}
+      </div>
+
+      {/* Instructions & image if provided */}
+      {(exercise.description || exercise.instructions || exercise.image_url) && (
+        <Card className="p-5 grid grid-cols-1 md:grid-cols-3 gap-4">
+          {exercise.image_url && (
+            <img
+              src={exercise.image_url}
+              alt={exercise.name}
+              className="w-full h-40 object-cover rounded-xl border border-[var(--border)]"
+            />
+          )}
+          <div className={exercise.image_url ? 'md:col-span-2 space-y-2' : 'md:col-span-3 space-y-2'}>
+            {exercise.description && <p className="text-sm text-[var(--text)]">{exercise.description}</p>}
+            {exercise.instructions && (
+              <p className="text-xs text-[var(--text-muted)] leading-relaxed">{exercise.instructions}</p>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {/* Progression Charts */}
+      {summary && summary.points.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card className="p-5 space-y-3">
+            <h2 className="font-display text-base font-bold text-[var(--text)]">Weight & Est. 1RM Progression</h2>
+            <WeightProgressionChart data={summary.points} unit={unit} />
+          </Card>
+          <Card className="p-5 space-y-3">
+            <h2 className="font-display text-base font-bold text-[var(--text)]">Total Reps per Session</h2>
+            <RepsProgressionChart data={summary.points} />
+          </Card>
+          <Card className="p-5 space-y-3 lg:col-span-2">
+            <h2 className="font-display text-base font-bold text-[var(--text)]">Exercise Volume History</h2>
+            <ExerciseVolumeChart data={summary.points} unit={unit} />
+          </Card>
+        </div>
+      )}
+
+      {/* Progression Engine Decision Log */}
+      {progEvents.length > 0 && (
+        <Card className="p-5 space-y-3">
+          <h2 className="font-display text-base font-bold text-[var(--text)]">Progression History Log</h2>
+          <div className="space-y-2">
+            {progEvents.map((ev) => (
+              <div
+                key={ev.id}
+                className="rounded-xl bg-[var(--surface-2)] border border-[var(--border)] p-3.5 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Badge
+                      variant={
+                        ev.outcome === 'weight_increase'
+                          ? 'accent'
+                          : ev.outcome === 'rep_increase'
+                          ? 'success'
+                          : ev.outcome === 'hold'
+                          ? 'warning'
+                          : 'info'
+                      }
+                    >
+                      {ev.outcome.replace('_', ' ')}
+                    </Badge>
+                    {ev.cycle_completed && <Badge variant="accent">Cycle Complete</Badge>}
+                  </div>
+                  <span className="text-[11px] text-[var(--text-dim)]">{formatDateTime(ev.recorded_at)}</span>
+                </div>
+                <div className="text-xs font-semibold text-[var(--text)] tabular-nums">
+                  Recommended: {formatTargetPattern(ev.next_recommended_weight_kg, ev.next_recommended_reps, ev.prescribed_sets, unit)}
+                </div>
+                <p className="text-xs text-[var(--text-muted)]">{ev.reason}</p>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* Recorded Sessions Table */}
+      <Card className="p-5 space-y-3">
+        <h2 className="font-display text-base font-bold text-[var(--text)]">Previous Sessions</h2>
+        {historyTimeline.length === 0 ? (
+          <p className="text-sm text-[var(--text-muted)] py-4">
+            No completed sessions recorded for {exercise.name} yet.
+          </p>
+        ) : (
+          <div className="space-y-2.5">
+            {historyTimeline.map(({ ce, session, sets }) => {
+              const vol = sets
+                .filter((s) => s.is_completed && !s.is_skipped)
+                .reduce((acc, s) => acc + s.weight_kg * s.reps, 0);
+              return (
+                <button
+                  key={ce.id}
+                  type="button"
+                  onClick={() => navigate('history', { sessionId: session.id })}
+                  className="w-full p-3.5 rounded-xl bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-[var(--border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <div>
+                    <div className="font-semibold text-sm text-[var(--text)] tabular-nums">
+                      {formatSetsInline(sets, unit)}
+                    </div>
+                    <div className="text-xs text-[var(--text-muted)] mt-0.5">
+                      {formatDateTime(session.completed_at ?? session.started_at)} • {session.workout_day_name_snapshot}
+                    </div>
+                  </div>
+                  <div className="text-xs font-bold text-[var(--accent)] tabular-nums shrink-0">
+                    {formatVolume(vol, unit)}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      <ExerciseSettingsModal
+        open={settingsModal.open}
+        onClose={() => setSettingsModal((s) => ({ ...s, open: false }))}
+        exerciseId={exercise.id}
+        exerciseName={exercise.name}
+        initialTab={settingsModal.tab}
+      />
+    </div>
+  );
+};
