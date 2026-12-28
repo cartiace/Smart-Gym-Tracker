@@ -59,6 +59,16 @@ export interface User {
   updated_at: string;
 }
 
+export interface Gym {
+  id: string;
+  user_id: string;
+  name: string;
+  is_default: boolean;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface UserPreferences {
   id: string;
   user_id: string;
@@ -72,6 +82,7 @@ export interface UserPreferences {
   vibration_enabled: boolean;
   theme: ThemeMode;
   active_template_id: string | null;
+  active_gym_id: string | null;
   last_completed_day_id: string | null;
   updated_at: string;
 }
@@ -134,6 +145,7 @@ export interface WorkoutExercise {
 export interface ProgressionSettings {
   id: string;
   user_id: string;
+  gym_id: string;
   exercise_id: string;
   enabled: boolean;
   method: ProgressionMethod;
@@ -154,6 +166,8 @@ export interface ProgressionSettings {
 export interface WorkoutSession {
   id: string;
   user_id: string;
+  gym_id: string | null;
+  gym_name_snapshot: string;
   template_id: string | null;
   template_name_snapshot: string;
   workout_day_id: string | null;
@@ -193,6 +207,8 @@ export interface CompletedExercise {
   exercise_name_snapshot: string;
   primary_muscle_group_snapshot: MuscleGroup;
   equipment_type_snapshot: EquipmentType;
+  replaced_exercise_id_snapshot?: string | null;
+  replaced_exercise_name_snapshot?: string | null;
   order_index: number;
   prescribed_sets_count: number;
   target_weight_kg_snapshot: number | null;
@@ -234,6 +250,7 @@ export interface ActualSetRecord {
 export interface ExerciseProgressionHistory {
   id: string;
   user_id: string;
+  gym_id: string;
   exercise_id: string;
   session_id: string | null;
   completed_exercise_id: string | null;
@@ -255,6 +272,7 @@ export interface ExerciseProgressionHistory {
 export interface PersonalRecord {
   id: string;
   user_id: string;
+  gym_id: string;
   exercise_id: string;
   session_id: string;
   completed_set_id: string | null;
@@ -343,6 +361,7 @@ export interface BackupPayload {
   app: 'SMART GYM';
   user: Pick<User, 'id' | 'email' | 'display_name'>;
   preferences: UserPreferences | null;
+  gyms?: Gym[];
   workout_templates: WorkoutTemplate[];
   workout_days: WorkoutDay[];
   custom_exercises: Exercise[];

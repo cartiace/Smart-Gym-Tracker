@@ -307,6 +307,15 @@ const SEED_DEFS: SeedExerciseDef[] = [
     instructions: 'Keep palms facing inward throughout entire curl. Control the eccentric downward.',
   },
   {
+    id: 'ex-cable-hammer-curl',
+    name: 'Cable Hammer Curl',
+    primary: 'Biceps',
+    secondary: ['Forearms'],
+    equipment: 'Cable',
+    description: 'Constant-tension neutral-grip rope curl targeting the brachialis and forearms.',
+    instructions: 'Attach a rope to a low pulley, pin elbows to sides, curl smoothly with thumbs up, and control the return.',
+  },
+  {
     id: 'ex-preacher-curl',
     name: 'Preacher Curl',
     primary: 'Biceps',

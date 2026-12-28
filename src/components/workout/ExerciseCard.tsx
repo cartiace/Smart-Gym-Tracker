@@ -13,10 +13,14 @@ import {
   TrendingUp,
   Minus,
   MoreVertical,
+  ArrowLeftRight,
+  RotateCcw,
+  Pin,
 } from 'lucide-react';
 import type { CompletedExercise, CompletedSet, ProgressionSettings, WeightUnit } from '../../types/domain';
 import { Card, Badge } from '../ui/primitives';
 import { buildLiveProgressionPreview, DEFAULT_PROGRESSION_CONFIG } from '../../lib/progression-engine';
+import { isExerciseSharedAcrossGyms } from '../../lib/gym-scope';
 import { cn, displayToKg, formatSetsInline, kgToDisplay } from '../../lib/utils';
 
 interface ExerciseCardProps {
@@ -24,6 +28,8 @@ interface ExerciseCardProps {
   index: number;
   totalExercises: number;
   progression: ProgressionSettings | undefined;
+  gymName?: string;
+  showGymScopeBadge?: boolean;
   unit: WeightUnit;
   onUpdateSet: (setId: string, patch: Partial<Pick<CompletedSet, 'weight_kg' | 'reps' | 'is_completed' | 'is_skipped'>>) => void;
   onAddSet: (completedExerciseId: string) => void;
@@ -31,6 +37,9 @@ interface ExerciseCardProps {
   onCopyPreviousSet: (set: CompletedSet, prevSet: CompletedSet) => void;
   onUpdateNotes: (completedExerciseId: string, notes: string) => void;
   onToggleSkipExercise: (completedExerciseId: string, currentlySkipped: boolean) => void;
+  onSwapExercise: (exercise: CompletedExercise & { sets: CompletedSet[] }) => void;
+  onRevertSwap: (completedExerciseId: string) => void;
+  onMakeSwapPermanent: (completedExerciseId: string) => void;
   onRemoveExercise: (completedExerciseId: string) => void;
   onMoveUp: () => void;
   onMoveDown: () => void;
@@ -43,6 +52,8 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
   index,
   totalExercises,
   progression,
+  gymName,
+  showGymScopeBadge = false,
   unit,
   onUpdateSet,
   onAddSet,
@@ -50,6 +61,9 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
   onCopyPreviousSet,
   onUpdateNotes,
   onToggleSkipExercise,
+  onSwapExercise,
+  onRevertSwap,
+  onMakeSwapPermanent,
   onRemoveExercise,
   onMoveUp,
   onMoveDown,
@@ -136,6 +150,11 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
               </button>
               {isSkipped && <Badge variant="muted">Skipped</Badge>}
               {effectiveProg.manual_override && <Badge variant="warning">Override</Badge>}
+              {showGymScopeBadge && (
+                <Badge variant={isExerciseSharedAcrossGyms(exercise.equipment_type_snapshot) ? 'muted' : 'info'}>
+                  {isExerciseSharedAcrossGyms(exercise.equipment_type_snapshot) ? 'Shared' : gymName || 'This Gym'}
+                </Badge>
+              )}
             </div>
             <div className="text-xs text-[var(--text-muted)] mt-0.5 flex items-center gap-2 flex-wrap">
               <span>{exercise.primary_muscle_group_snapshot}</span>
@@ -144,9 +163,40 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
               <span>•</span>
               <span>{exercise.prescribed_sets_count} prescribed sets</span>
             </div>
+            {exercise.replaced_exercise_name_snapshot && (
+              <div className="mt-2 flex items-center gap-2 flex-wrap">
+                <Badge variant="accent">
+                  <ArrowLeftRight className="h-3 w-3" />
+                  Swapped from {exercise.replaced_exercise_name_snapshot}
+                </Badge>
+                <button
+                  type="button"
+                  onClick={() => onMakeSwapPermanent(exercise.id)}
+                  className="text-[11px] font-semibold text-[var(--accent)] hover:underline cursor-pointer inline-flex items-center gap-1"
+                >
+                  <Pin className="h-3 w-3" /> Make Permanent
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRevertSwap(exercise.id)}
+                  className="text-[11px] font-semibold text-[var(--text-muted)] hover:text-[var(--text)] hover:underline cursor-pointer inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="h-3 w-3" /> Revert
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-1 shrink-0 relative">
+            <button
+              type="button"
+              onClick={() => onSwapExercise(exercise)}
+              title="Swap exercise"
+              aria-label="Swap exercise"
+              className="h-9 w-9 rounded-xl text-[var(--text-muted)] hover:text-[var(--accent)] hover:bg-[var(--surface-2)] flex items-center justify-center cursor-pointer"
+            >
+              <ArrowLeftRight className="h-4 w-4" />
+            </button>
             <button
               type="button"
               onClick={() => onOpenSettings(exercise.exercise_id, exercise.exercise_name_snapshot, 'settings')}
@@ -168,7 +218,32 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
             {menuOpen && (
               <>
                 <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
-                <div className="absolute right-0 top-10 z-20 w-52 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 text-sm">
+                <div className="absolute right-0 top-10 z-20 w-56 rounded-2xl bg-[var(--surface-2)] border border-[var(--border-strong)] shadow-2xl p-1.5 text-sm">
+                  <button
+                    type="button"
+                    onClick={() => { setMenuOpen(false); onSwapExercise(exercise); }}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-[var(--surface-hover)] text-[var(--text)] text-xs font-semibold cursor-pointer"
+                  >
+                    <ArrowLeftRight className="h-4 w-4 text-[var(--accent)]" /> Swap Exercise
+                  </button>
+                  {exercise.replaced_exercise_name_snapshot && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => { setMenuOpen(false); onMakeSwapPermanent(exercise.id); }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-[var(--surface-hover)] text-[var(--text)] text-xs font-semibold cursor-pointer"
+                      >
+                        <Pin className="h-4 w-4 text-[var(--accent)]" /> Update Split Permanently
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setMenuOpen(false); onRevertSwap(exercise.id); }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-[var(--surface-hover)] text-[var(--text)] text-xs font-semibold cursor-pointer"
+                      >
+                        <RotateCcw className="h-4 w-4 text-[var(--warning)]" /> Revert to {exercise.replaced_exercise_name_snapshot}
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => { setMenuOpen(false); onOpenHistory(exercise.exercise_id); }}

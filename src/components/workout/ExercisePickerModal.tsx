@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Search, Plus, Dumbbell, Check } from 'lucide-react';
-import { Modal, Input, Button, Badge, Label, Select } from '../ui/primitives';
+import { Modal, Input, Button, Badge, Label, Select, Switch } from '../ui/primitives';
 import { MUSCLE_GROUPS, EQUIPMENT_TYPES, type EquipmentType, type Exercise, type MuscleGroup } from '../../types/domain';
 import { useAppStore } from '../../store/useAppStore';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -11,15 +11,30 @@ interface ExercisePickerModalProps {
   open: boolean;
   onClose: () => void;
   title?: string;
+  description?: string;
   showSetConfig?: boolean;
-  onSelect: (payload: { exercise: Exercise; targetSets: number; startingWeightKg: number | null }) => void | Promise<void>;
+  initialMuscleFilter?: MuscleGroup | 'All';
+  excludeExerciseId?: string | null;
+  showPermanentSwapOption?: boolean;
+  permanentSwapLabel?: string;
+  onSelect: (payload: {
+    exercise: Exercise;
+    targetSets: number;
+    startingWeightKg: number | null;
+    makePermanent: boolean;
+  }) => void | Promise<void>;
 }
 
 export const ExercisePickerModal: React.FC<ExercisePickerModalProps> = ({
   open,
   onClose,
   title = 'Add Exercise',
+  description = 'Search the exercise library or create a custom movement',
   showSetConfig = true,
+  initialMuscleFilter = 'All',
+  excludeExerciseId = null,
+  showPermanentSwapOption = false,
+  permanentSwapLabel = 'Also update this workout split permanently',
   onSelect,
 }) => {
   const exercises = useAppStore((s) => s.exercises);
@@ -30,9 +45,10 @@ export const ExercisePickerModal: React.FC<ExercisePickerModalProps> = ({
   const unit = prefs?.weight_unit ?? 'kg';
 
   const [query, setQuery] = useState('');
-  const [muscleFilter, setMuscleFilter] = useState<MuscleGroup | 'All'>('All');
+  const [muscleFilter, setMuscleFilter] = useState<MuscleGroup | 'All'>(initialMuscleFilter);
   const [targetSets, setTargetSets] = useState('3');
   const [startingWeight, setStartingWeight] = useState('');
+  const [makePermanent, setMakePermanent] = useState(false);
   const [creating, setCreating] = useState(false);
 
   // Quick custom exercise form
@@ -40,9 +56,21 @@ export const ExercisePickerModal: React.FC<ExercisePickerModalProps> = ({
   const [customMuscle, setCustomMuscle] = useState<MuscleGroup>('Chest');
   const [customEquipment, setCustomEquipment] = useState<EquipmentType>('Dumbbell');
 
+  useEffect(() => {
+    if (!open) return;
+    setMuscleFilter(initialMuscleFilter);
+    setMakePermanent(false);
+    setQuery('');
+    setCreating(false);
+    if (initialMuscleFilter !== 'All') {
+      setCustomMuscle(initialMuscleFilter);
+    }
+  }, [open, initialMuscleFilter]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return exercises.filter((ex) => {
+      if (excludeExerciseId && ex.id === excludeExerciseId) return false;
       if (muscleFilter !== 'All' && ex.primary_muscle_group !== muscleFilter) return false;
       if (!q) return true;
       return (
@@ -51,7 +79,7 @@ export const ExercisePickerModal: React.FC<ExercisePickerModalProps> = ({
         ex.equipment_type.toLowerCase().includes(q)
       );
     });
-  }, [exercises, query, muscleFilter]);
+  }, [exercises, query, muscleFilter, excludeExerciseId]);
 
   const handlePick = async (ex: Exercise) => {
     const parsedSets = Math.max(1, Math.min(20, Number(targetSets) || 3));
@@ -60,9 +88,11 @@ export const ExercisePickerModal: React.FC<ExercisePickerModalProps> = ({
       exercise: ex,
       targetSets: parsedSets,
       startingWeightKg: parsedW !== null && Number.isFinite(parsedW) && parsedW >= 0 ? parsedW : null,
+      makePermanent: showPermanentSwapOption ? makePermanent : false,
     });
     setQuery('');
     setStartingWeight('');
+    setMakePermanent(false);
     onClose();
   };
 
@@ -94,10 +124,25 @@ export const ExercisePickerModal: React.FC<ExercisePickerModalProps> = ({
       open={open}
       onClose={onClose}
       title={title}
-      description="Search the exercise library or create a custom movement"
+      description={description}
       maxWidthClass="max-w-xl"
     >
       <div className="space-y-4">
+        {showPermanentSwapOption && !creating && (
+          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[var(--text)]">{permanentSwapLabel}</div>
+              <div className="text-[11px] text-[var(--text-dim)]">
+                Off = swap for this session only (default stays unchanged).
+              </div>
+            </div>
+            <Switch
+              checked={makePermanent}
+              onCheckedChange={setMakePermanent}
+              ariaLabel="Update split permanently"
+            />
+          </div>
+        )}
         {creating ? (
           <form onSubmit={handleQuickCreate} className="space-y-3.5">
             <div>

@@ -27,6 +27,7 @@ export interface SessionDataBundle {
 }
 
 export interface DetectedPRCandidate {
+  gym_id: string;
   exercise_id: string;
   exercise_name: string;
   completed_set_id: string | null;
@@ -38,11 +39,13 @@ export interface DetectedPRCandidate {
 
 /**
  * Evaluates new personal records strictly from valid completed non-warmup sets
- * against existing historical PR records.
+ * against existing historical PR records scoped by (gym_id, exercise_id).
+ * Dumbbell & Barbell use gym_id = '__shared__' so they share PRs across all gyms.
  */
 export function detectNewPersonalRecords(
   existingPrs: PersonalRecord[],
   sessionExercises: Array<{
+    gym_id?: string;
     exercise_id: string;
     exercise_name_snapshot: string;
     sets: CompletedSet[];
@@ -50,7 +53,8 @@ export function detectNewPersonalRecords(
 ): DetectedPRCandidate[] {
   const bestByKey = new Map<string, number>();
   for (const pr of existingPrs) {
-    const key = `${pr.exercise_id}:${pr.record_type}`;
+    const scope = pr.gym_id ?? '__shared__';
+    const key = `${scope}:${pr.exercise_id}:${pr.record_type}`;
     const prev = bestByKey.get(key) ?? -Infinity;
     if (pr.value > prev) bestByKey.set(key, pr.value);
   }
@@ -58,6 +62,7 @@ export function detectNewPersonalRecords(
   const newCandidates: DetectedPRCandidate[] = [];
 
   for (const ex of sessionExercises) {
+    const scope = ex.gym_id ?? '__shared__';
     const validSets = ex.sets.filter((s) => s.is_completed && !s.is_skipped && !s.is_warmup && s.reps > 0);
     if (validSets.length === 0) continue;
 
@@ -69,10 +74,11 @@ export function detectNewPersonalRecords(
       }
     }
     if (bestWeightSet && bestWeightSet.weight_kg > 0) {
-      const k = `${ex.exercise_id}:max_weight`;
+      const k = `${scope}:${ex.exercise_id}:max_weight`;
       if (bestWeightSet.weight_kg > (bestByKey.get(k) ?? -Infinity)) {
         bestByKey.set(k, bestWeightSet.weight_kg);
         newCandidates.push({
+          gym_id: scope,
           exercise_id: ex.exercise_id,
           exercise_name: ex.exercise_name_snapshot,
           completed_set_id: bestWeightSet.id,
@@ -92,10 +98,11 @@ export function detectNewPersonalRecords(
       }
     }
     if (bestRepSet) {
-      const k = `${ex.exercise_id}:max_reps`;
+      const k = `${scope}:${ex.exercise_id}:max_reps`;
       if (bestRepSet.reps > (bestByKey.get(k) ?? -Infinity)) {
         bestByKey.set(k, bestRepSet.reps);
         newCandidates.push({
+          gym_id: scope,
           exercise_id: ex.exercise_id,
           exercise_name: ex.exercise_name_snapshot,
           completed_set_id: bestRepSet.id,
@@ -118,10 +125,11 @@ export function detectNewPersonalRecords(
       }
     }
     if (best1RmSet && best1RmVal > 0) {
-      const k = `${ex.exercise_id}:estimated_1rm`;
+      const k = `${scope}:${ex.exercise_id}:estimated_1rm`;
       if (best1RmVal > (bestByKey.get(k) ?? -Infinity) + 0.01) {
         bestByKey.set(k, best1RmVal);
         newCandidates.push({
+          gym_id: scope,
           exercise_id: ex.exercise_id,
           exercise_name: ex.exercise_name_snapshot,
           completed_set_id: best1RmSet.id,
@@ -136,10 +144,11 @@ export function detectNewPersonalRecords(
     // 4. Max total exercise session volume
     const totalVolume = roundWeight(validSets.reduce((acc, s) => acc + s.weight_kg * s.reps, 0));
     if (totalVolume > 0) {
-      const k = `${ex.exercise_id}:max_volume`;
+      const k = `${scope}:${ex.exercise_id}:max_volume`;
       if (totalVolume > (bestByKey.get(k) ?? -Infinity) + 0.01) {
         bestByKey.set(k, totalVolume);
         newCandidates.push({
+          gym_id: scope,
           exercise_id: ex.exercise_id,
           exercise_name: ex.exercise_name_snapshot,
           completed_set_id: null,

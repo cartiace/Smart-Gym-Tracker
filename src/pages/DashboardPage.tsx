@@ -12,13 +12,15 @@ import {
   Plus,
   CheckCircle2,
   Clock,
+  MapPin,
 } from 'lucide-react';
-import { Card, Button, Badge, EmptyState } from '../components/ui/primitives';
+import { Card, Button, Badge, EmptyState, Select } from '../components/ui/primitives';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
 import { resolveCycleState } from '../lib/cycle-engine';
+import { resolveProgressionGymKey } from '../lib/gym-scope';
 import { computeWeeklyStats, computeWorkoutStreak, generateSmartInsights } from '../lib/analytics-engine';
-import { logRestDayComplete, logUnscheduledRestDay, startWorkoutSession } from '../db/repository';
+import { logRestDayComplete, logUnscheduledRestDay, setActiveGym, startWorkoutSession } from '../db/repository';
 import {
   formatDurationHuman,
   formatRelativeDate,
@@ -31,6 +33,7 @@ export const DashboardPage: React.FC = () => {
   const currentUser = useAuthStore((s) => s.currentUser);
   const {
     preferences,
+    gyms,
     templates,
     days,
     workoutExercises,
@@ -47,6 +50,10 @@ export const DashboardPage: React.FC = () => {
   } = useAppStore();
 
   const unit = preferences?.weight_unit ?? 'kg';
+  const activeGym = useMemo(
+    () => gyms.find((g) => g.id === preferences?.active_gym_id) ?? gyms[0] ?? null,
+    [gyms, preferences?.active_gym_id]
+  );
   const activeTemplate = useMemo(
     () => templates.find((t) => t.id === preferences?.active_template_id) ?? templates.find((t) => t.is_active) ?? templates[0] ?? null,
     [templates, preferences]
@@ -68,17 +75,19 @@ export const DashboardPage: React.FC = () => {
   const todayExercises = useMemo(() => {
     if (!todayBlock || todayBlock.day_type !== 'workout') return [];
     const exMap = new Map(exercises.map((e) => [e.id, e]));
-    const progMap = new Map(progressionSettings.map((p) => [p.exercise_id, p]));
     return workoutExercises
       .filter((we) => we.workout_day_id === todayBlock.id)
       .sort((a, b) => a.order_index - b.order_index)
-      .map((we) => ({
-        we,
-        exercise: exMap.get(we.exercise_id),
-        progression: progMap.get(we.exercise_id),
-      }))
+      .map((we) => {
+        const ex = exMap.get(we.exercise_id);
+        const gymKey = resolveProgressionGymKey(ex?.equipment_type, activeGym?.id);
+        const progression = progressionSettings.find(
+          (p) => p.exercise_id === we.exercise_id && p.gym_id === gymKey
+        );
+        return { we, exercise: ex, progression };
+      })
       .filter((x) => Boolean(x.exercise));
-  }, [todayBlock, workoutExercises, exercises, progressionSettings]);
+  }, [todayBlock, workoutExercises, exercises, progressionSettings, activeGym?.id]);
 
   const weekly = useMemo(() => computeWeeklyStats(sessions), [sessions]);
   const streak = useMemo(() => computeWorkoutStreak(sessions), [sessions]);
@@ -114,6 +123,7 @@ export const DashboardPage: React.FC = () => {
       templateId: activeTemplate?.id ?? null,
       workoutDayId: todayBlock?.day_type === 'workout' ? todayBlock.id : null,
       customName: todayBlock?.day_type === 'workout' ? todayBlock.name : 'Quick Workout',
+      gymId: activeGym?.id ?? null,
     });
     await refresh();
     navigate('active-workout');
@@ -184,6 +194,41 @@ export const DashboardPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap shrink-0">
+          {gyms.length > 1 && activeGym && (
+            <div className="min-w-[140px]">
+              <Select
+                value={activeGym.id}
+                aria-label="Select active gym"
+                onChange={async (e) => {
+                  if (!currentUser) return;
+                  await setActiveGym(currentUser.id, e.target.value);
+                  await refresh();
+                  const picked = gyms.find((g) => g.id === e.target.value);
+                  toast({
+                    title: `Switched to ${picked?.name ?? 'gym'}`,
+                    description: 'Machine & cable targets updated. Dumbbell & Barbell stay shared.',
+                  });
+                }}
+                className="h-9 text-xs py-1.5"
+              >
+                {gyms.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
+          {gyms.length === 1 && activeGym && (
+            <button
+              type="button"
+              onClick={() => navigate('profile')}
+              className="h-9 px-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] inline-flex items-center gap-1.5 cursor-pointer"
+              title="Manage gyms in Profile"
+            >
+              <MapPin className="h-3.5 w-3.5 text-[var(--accent)]" /> {activeGym.name}
+            </button>
+          )}
           {!activeSession && (
             <Button variant="secondary" size="sm" onClick={handleStartQuickWorkout}>
               <Plus className="h-4 w-4" /> Quick Log

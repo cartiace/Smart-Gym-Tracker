@@ -87,6 +87,8 @@ describe('Analytics Engine (Strict Real-Data Accuracy)', () => {
       {
         id: 'sess-1',
         user_id: 'u1',
+        gym_id: 'g1',
+        gym_name_snapshot: 'Main Gym',
         template_id: null,
         template_name_snapshot: 'PPL',
         workout_day_id: null,
@@ -108,6 +110,8 @@ describe('Analytics Engine (Strict Real-Data Accuracy)', () => {
       {
         id: 'sess-2',
         user_id: 'u1',
+        gym_id: 'g1',
+        gym_name_snapshot: 'Main Gym',
         template_id: null,
         template_name_snapshot: 'PPL',
         workout_day_id: null,
@@ -197,6 +201,8 @@ describe('Analytics Engine (Strict Real-Data Accuracy)', () => {
     const makeSess = (id: string, daysAgo: number, type: 'workout' | 'rest'): WorkoutSession => ({
       id,
       user_id: 'u1',
+      gym_id: 'g1',
+      gym_name_snapshot: 'Main Gym',
       template_id: null,
       template_name_snapshot: 'PPLUL',
       workout_day_id: null,

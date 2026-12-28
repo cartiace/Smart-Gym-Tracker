@@ -2,7 +2,7 @@
 
 **SMART GYM** is an offline-first personal workout tracker built for both **web/mobile browsers** and **Android** (via Capacitor 9). It remembers every set, rep, and weight you lift, adapts to any custom training split without forcing a 7-day calendar, calculates exact next-workout recommendations using an automatic **All Sets Together** progressive overload engine, and stores all data locally in a relational database with optional **Supabase PostgreSQL** cloud sync.
 
-> **Download Android APK (v1.7):** [Releases → SMART GYM v1.7 (Android 16 APK)](https://github.com/cartiace/Smart-Gym-Tracker/releases/tag/v1.7)
+> **Download Android APK:** [Releases → Latest Android 16 APK](https://github.com/cartiace/Smart-Gym-Tracker/releases/latest)
 
 ---
 
@@ -58,7 +58,7 @@ Most gym loggers only record what you *already* did. SMART GYM closes the loop:
 - Jump directly to any block with **`Set Next`** (useful if today is e.g. Lower day instead of Push on day one).
 - Optional editable **Starter Blueprints** included (`PPLUL`, `PPL + Arms`, `PPL + Rest + Upper/Lower/Arms`) — copied into real editable rows with **zero fake workout history**.
 
-### 3. Searchable Exercise Library (78 Built-In + Custom)
+### 3. Searchable Exercise Library (79 Built-In + Custom)
 - Organized across all **11 muscle groups**:
   `Chest`, `Back`, `Shoulders`, `Biceps`, `Triceps`, `Forearms`, `Quadriceps`, `Hamstrings`, `Glutes`, `Calves`, `Abs and Core`
 - Includes primary/secondary muscles, equipment type, description, and form instructions.
@@ -72,6 +72,8 @@ Most gym loggers only record what you *already* did. SMART GYM closes the loop:
 - Different weights allowed on individual sets.
 - Pause, resume, minimize (with a live resume bar), finish, or cancel with confirmation.
 - **Instant autosave:** Every edit writes straight to IndexedDB so closing the app or refreshing the page never loses an unfinished workout.
+- **Swap Exercise (Session-Only Default + Make Permanent):** Swap any exercise mid-workout (e.g., **Dumbbell Hammer Curl → Cable Hammer Curl**) with its own previous performance, weights, and progression. Swaps stay session-only by default so your split stays unchanged next time — or tap **`Make Permanent`** / **`Revert`** directly on the card badge.
+- **Multiple Gyms (Dumbbell & Barbell Shared):** Add multiple gyms in **Profile → My Gyms** (e.g., `Main Gym`, `Office Gym`). **`Dumbbell`** and **`Barbell`** lifts share one unified progression & PR history across all gyms, while **machines, cables, Smith machines, and other equipment** track independently per gym. You can switch gyms before starting or by tapping the gym badge in the active workout header.
 
 ### 5. Integrated Non-Blocking Rest Timer
 - Presets: `30s`, `60s`, `90s`, `120s`, custom duration, and `±15s` quick adjust.
@@ -183,7 +185,7 @@ SMART GYM uses the **All Sets Together** double-progression method (`src/lib/pro
 
 ## Installing on Android (APK)
 
-1. Download **`SMART-GYM-Android16.apk`** from the [latest GitHub Release](https://github.com/cartiace/Smart-Gym-Tracker/releases/tag/v1.7).
+1. Download **`SMART-GYM-Android16.apk`** from the [latest GitHub Release](https://github.com/cartiace/Smart-Gym-Tracker/releases/latest).
 2. Open the downloaded file via your phone's **Files** app.
 3. Allow **Install unknown apps** for your file manager/browser if prompted, then tap **Install**.
    *(Because this is a local debug-signed APK not distributed through the Play Store, Google Play Protect may ask you to tap **More details → Install anyway**.)*
@@ -199,7 +201,7 @@ Open **Profile → Data Backup & Export**:
 
 | Option | Format | What It Contains |
 |---|---|---|
-| **Export Spreadsheet (`.xlsx`)** | Excel / Google Sheets workbook | **8 formatted, auto-sized sheets:** `Summary`, `Workouts`, `Sets Log`, `Progression Rules`, `Progression History`, `Personal Records`, `Splits & Blocks`, `Custom Exercises` |
+| **Export Spreadsheet (`.xlsx`)** | Excel / Google Sheets workbook | **9 formatted, auto-sized sheets:** `Summary`, `Gyms`, `Workouts`, `Sets Log`, `Progression Rules`, `Progression History`, `Personal Records`, `Splits & Blocks`, `Custom Exercises` |
 | **Export Full Backup (JSON)** | `.json` | Complete restorable database snapshot of all splits, blocks, custom exercises, progression rules, sessions, sets, progression history, PRs, and preferences |
 | **Export History (CSV)** | `.csv` | Flat set-by-set history table for quick filtering or scripting |
 | **Restore Backup** | `.json` import | Validated with Zod — restores your full data cleanly inside a single IndexedDB transaction |
@@ -224,8 +226,8 @@ Open **Profile → Data Backup & Export**:
 If you want multi-device cloud backup/sync backed by PostgreSQL:
 
 1. Create a free [Supabase](https://supabase.com) project.
-2. Open the **SQL Editor** in Supabase and run [`supabase/migrations/0001_initial_schema.sql`](supabase/migrations/0001_initial_schema.sql).
-   This creates all 12 relational tables, indexes, `updated_at` triggers, auto-profile signup trigger, and strict **Row Level Security (RLS)** policies (`auth.uid() = user_id` on every table).
+2. Open the **SQL Editor** in Supabase and run [`supabase/migrations/0001_initial_schema.sql`](supabase/migrations/0001_initial_schema.sql) followed by [`supabase/migrations/0002_gyms_and_swaps.sql`](supabase/migrations/0002_gyms_and_swaps.sql).
+   These create all 13 relational tables (including `gyms`), per-gym progression scoping, swap snapshots, indexes, `updated_at` triggers, auto-profile signup trigger, and strict **Row Level Security (RLS)** policies (`auth.uid() = user_id` on every table).
 3. Copy `.env.example` to `.env` and fill in your public project values:
    ```env
    VITE_SUPABASE_URL=https://YOUR_PROJECT.supabase.co
@@ -308,12 +310,13 @@ The signed debug APK is written to:
 │   │   ├── ui/primitives.tsx         # Accessible dark/light UI components & portal Modals
 │   │   └── workout/                  # ExerciseCard, ExercisePickerModal, Settings & Summary modals
 │   ├── data/
-│   │   ├── seed-exercises.ts         # 78 built-in exercises across 11 muscle groups
+│   │   ├── seed-exercises.ts         # 79 built-in exercises across 11 muscle groups (incl. Cable Hammer Curl)
 │   │   └── starter-blueprints.ts     # Optional editable split blueprints
 │   ├── db/
-│   │   ├── database.ts               # Dexie.js IndexedDB schema (12 relational tables)
-│   │   └── repository.ts             # Transactional CRUD, completion, rollback delete, exports & sync
+│   │   ├── database.ts               # Dexie.js IndexedDB schema v2 (13 relational tables, auto-migrates v1 -> v2)
+│   │   └── repository.ts             # Transactional CRUD, gyms, swaps, completion, rollback delete, exports & sync
 │   ├── lib/
+│   │   ├── gym-scope.ts              # Shared scope rule (Dumbbell/Barbell shared; all others per gym)
 │   │   ├── progression-engine.ts     # Pure All-Sets-Together progressive overload engine
 │   │   ├── cycle-engine.ts           # Session-based arbitrary-length cycle resolver
 │   │   ├── analytics-engine.ts       # PR detection, Epley 1RM, streaks, trends & real insights
@@ -345,11 +348,11 @@ The signed debug APK is written to:
 npm test
 ```
 
-The automated test suite (**19 tests across 4 files**) verifies:
+The automated test suite (**21 tests across 4 files**) verifies:
 - **`progression-engine.test.ts` (9 tests):** Exact `40 kg: 8 → 9 → 10 → 11 → 12 → 42.5 kg × 8` sequence, failed-set hold (`10/10/8 → hold`), partial max-rep hold (`12/12/11`), skipped/incomplete sets, under-weight sets, custom increments (`5 kg`, `1 kg`), warm-up ignoring, disabled progression, live previews, and first-time baseline weight inference (`35 kg — 7/7/6`).
 - **`cycle-engine.test.ts` (3 tests):** 5-block PPLUL wraparound, 4-block PPL+Arms, 7-block cycle with rest day, and non-weekday cursor resolution.
 - **`analytics-engine.test.ts` (4 tests):** PR detection (`max_weight`, `max_reps`, `estimated_1rm`, `max_volume`), zero fabricated stats, improving trends & real insights, and flexible **5-on/2-off** + logged rest day streak logic.
-- **`repository.test.ts` (3 tests):** Full IndexedDB integration (PPLUL W1→W6, independent exercise progression, active session recovery, manual override, switching/deleting splits preserving history, multi-account isolation, JSON backup export/restore, CSV export, 8-sheet `.xlsx` export, first-time non-`0 kg` baseline, and workout history deletion rollback).
+- **`repository.test.ts` (5 tests):** Full IndexedDB integration (PPLUL W1→W6, independent exercise progression, active session recovery, manual override, switching/deleting splits preserving history, multi-account isolation, JSON backup export/restore including `v1 → v2` compatibility, CSV export, 9-sheet `.xlsx` export, first-time non-`0 kg` baseline, workout history deletion rollback, session-only/revert/permanent exercise swap, and multi-gym isolation with shared Dumbbell/Barbell progression).
 
 ---
 

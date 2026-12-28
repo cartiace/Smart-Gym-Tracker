@@ -12,17 +12,26 @@ import {
   Sliders,
   Timer,
   FileSpreadsheet,
+  MapPin,
+  Plus,
+  Trash2,
+  Edit3,
+  Check,
 } from 'lucide-react';
-import { Card, Button, Input, Label, Select, Switch, Badge } from '../components/ui/primitives';
+import { Card, Button, Input, Label, Select, Switch, Badge, ConfirmDialog } from '../components/ui/primitives';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
 import {
+  createGym,
+  deleteGym,
   exportUserBackup,
   exportUserSpreadsheet,
   exportWorkoutHistoryCsv,
   pullBackupFromSupabase,
   pushBackupToSupabase,
   restoreUserBackup,
+  setActiveGym,
+  updateGym,
   updateUserPreferences,
 } from '../db/repository';
 import { displayToKg, kgToDisplay } from '../lib/utils';
@@ -40,12 +49,16 @@ export const ProfilePage: React.FC = () => {
     signOut,
     renameCurrentUser,
   } = useAuthStore();
-  const { preferences, refresh, resetForSignOut, toast } = useAppStore();
+  const { preferences, gyms, refresh, resetForSignOut, toast } = useAppStore();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const unit: WeightUnit = preferences?.weight_unit ?? 'kg';
 
   const [nameDraft, setNameDraft] = useState(currentUser?.display_name ?? '');
+  const [newGymName, setNewGymName] = useState('');
+  const [editingGymId, setEditingGymId] = useState<string | null>(null);
+  const [editingGymName, setEditingGymName] = useState('');
+  const [deleteGymTarget, setDeleteGymTarget] = useState<{ id: string; name: string } | null>(null);
   const [minReps, setMinReps] = useState(String(preferences?.default_min_reps ?? 8));
   const [maxReps, setMaxReps] = useState(String(preferences?.default_max_reps ?? 12));
   const [incDisplay, setIncDisplay] = useState(
@@ -290,6 +303,121 @@ export const ProfilePage: React.FC = () => {
         )}
       </Card>
 
+      {/* My Gyms */}
+      <Card className="p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
+            <MapPin className="h-4.5 w-4.5 text-[var(--accent)]" /> My Gyms
+          </h2>
+          <Badge variant="muted">{gyms.length} {gyms.length === 1 ? 'gym' : 'gyms'}</Badge>
+        </div>
+        <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+          Machine, cable, and other equipment weights track <strong>separately per gym</strong>.{' '}
+          <strong>Dumbbell</strong> and <strong>Barbell</strong> lifts stay <strong>shared across all gyms</strong>.
+        </p>
+
+        <div className="space-y-2">
+          {gyms.map((g) => {
+            const isActive = preferences.active_gym_id === g.id;
+            const isEditing = editingGymId === g.id;
+            return (
+              <div
+                key={g.id}
+                className="p-3 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                {isEditing ? (
+                  <form
+                    className="flex gap-2 flex-1"
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!editingGymName.trim()) return;
+                      await updateGym(currentUser.id, g.id, { name: editingGymName.trim() });
+                      setEditingGymId(null);
+                      await refresh();
+                      toast({ title: 'Gym renamed', variant: 'success' });
+                    }}
+                  >
+                    <Input
+                      value={editingGymName}
+                      onChange={(e) => setEditingGymName(e.target.value)}
+                      className="h-9"
+                      autoFocus
+                    />
+                    <Button type="submit" size="sm">Save</Button>
+                    <Button type="button" variant="secondary" size="sm" onClick={() => setEditingGymId(null)}>Cancel</Button>
+                  </form>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-semibold text-sm text-[var(--text)] truncate">{g.name}</span>
+                      {isActive && <Badge variant="accent">Active</Badge>}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!isActive && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={async () => {
+                            await setActiveGym(currentUser.id, g.id);
+                            await refresh();
+                            toast({ title: `Active gym set to ${g.name}` });
+                          }}
+                        >
+                          <Check className="h-3.5 w-3.5" /> Set Active
+                        </Button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingGymId(g.id);
+                          setEditingGymName(g.name);
+                        }}
+                        aria-label={`Rename ${g.name}`}
+                        className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface)] cursor-pointer"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                      {gyms.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteGymTarget({ id: g.id, name: g.name })}
+                          aria-label={`Delete ${g.name}`}
+                          className="h-8 w-8 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[#f87171] hover:bg-[rgba(239,68,68,0.1)] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <form
+          className="flex gap-2"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!newGymName.trim()) return;
+            await createGym(currentUser.id, { name: newGymName.trim(), setActive: true });
+            setNewGymName('');
+            await refresh();
+            toast({ title: 'Gym added', description: 'Set as your active gym.', variant: 'success' });
+          }}
+        >
+          <Input
+            value={newGymName}
+            onChange={(e) => setNewGymName(e.target.value)}
+            placeholder="Add gym (e.g., Office Gym, Home Gym)"
+            className="flex-1"
+          />
+          <Button type="submit" variant="secondary">
+            <Plus className="h-4 w-4" /> Add
+          </Button>
+        </form>
+      </Card>
+
       {/* Units & Appearance */}
       <Card className="p-5 space-y-4">
         <h2 className="font-display text-base font-bold text-[var(--text)]">Units & Theme</h2>
@@ -473,7 +601,8 @@ export const ProfilePage: React.FC = () => {
         ) : (
           <p className="text-xs text-[var(--text-muted)] leading-relaxed">
             Running 100% offline with local IndexedDB relational persistence. To enable multi-device cloud sync, apply the migration in{' '}
-            <code className="text-[var(--accent)]">supabase/migrations/0001_initial_schema.sql</code> and set{' '}
+            <code className="text-[var(--accent)]">supabase/migrations/0001_initial_schema.sql</code> and{' '}
+            <code className="text-[var(--accent)]">0002_gyms_and_swaps.sql</code> and set{' '}
             <code className="text-[var(--accent)]">VITE_SUPABASE_URL</code> &amp;{' '}
             <code className="text-[var(--accent)]">VITE_SUPABASE_ANON_KEY</code> in your <code className="text-[var(--accent)]">.env</code> file.
           </p>
@@ -508,9 +637,28 @@ export const ProfilePage: React.FC = () => {
           />
         </div>
         <p className="text-xs text-[var(--text-dim)]">
-          Spreadsheet export (.xlsx) creates 8 sheets — Summary, Workouts, Sets Log, Progression Rules, Progression History, Personal Records, Splits &amp; Blocks, and Custom Exercises — ready for Excel or Google Sheets. Full JSON backups can be restored anytime.
+          Spreadsheet export (.xlsx) creates 9 sheets — Summary, Gyms, Workouts, Sets Log, Progression Rules, Progression History, Personal Records, Splits &amp; Blocks, and Custom Exercises — ready for Excel or Google Sheets. Full JSON backups can be restored anytime.
         </p>
       </Card>
+
+      <ConfirmDialog
+        open={Boolean(deleteGymTarget)}
+        onClose={() => setDeleteGymTarget(null)}
+        onConfirm={async () => {
+          if (!deleteGymTarget) return;
+          try {
+            await deleteGym(currentUser.id, deleteGymTarget.id);
+            await refresh();
+            toast({ title: 'Gym removed', description: 'Past workout history snapshots remain intact.' });
+          } catch (err) {
+            toast({ title: 'Cannot delete gym', description: err instanceof Error ? err.message : 'Error', variant: 'error' });
+          }
+        }}
+        title={`Delete ${deleteGymTarget?.name ?? 'gym'}?`}
+        message="This removes the gym profile from your selector, while keeping all past workout history snapshots intact."
+        confirmLabel="Delete Gym"
+        destructive
+      />
     </div>
   );
 };

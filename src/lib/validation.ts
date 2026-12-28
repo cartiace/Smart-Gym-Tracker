@@ -70,11 +70,17 @@ export const preferencesSchema = z
     path: ['default_max_reps'],
   });
 
+export const gymSchema = z.object({
+  name: z.string().trim().min(1, 'Gym name is required').max(60),
+  notes: z.string().trim().max(240).optional().default(''),
+});
+
 export const backupPayloadSchema = z.object({
   schema_version: z.number().int().positive(),
   exported_at: z.string(),
   app: z.literal('SMART GYM'),
   preferences: z.any().nullable(),
+  gyms: z.array(z.any()).optional(),
   workout_templates: z.array(z.any()),
   workout_days: z.array(z.any()),
   custom_exercises: z.array(z.any()),

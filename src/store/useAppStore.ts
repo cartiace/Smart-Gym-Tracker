@@ -5,6 +5,7 @@ import type {
   CompletedSet,
   Exercise,
   ExerciseProgressionHistory,
+  Gym,
   HydratedWorkoutSession,
   PersonalRecord,
   ProgressionSettings,
@@ -35,6 +36,7 @@ interface AppState {
   loading: boolean;
 
   preferences: UserPreferences | null;
+  gyms: Gym[];
   templates: WorkoutTemplate[];
   days: WorkoutDay[];
   workoutExercises: WorkoutExercise[];
@@ -68,6 +70,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   loading: false,
 
   preferences: null,
+  gyms: [],
   templates: [],
   days: [],
   workoutExercises: [],
@@ -106,6 +109,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         hydrated: true,
         loading: false,
         preferences: bundle.preferences,
+        gyms: bundle.gyms,
         templates: bundle.templates,
         days: bundle.days,
         workoutExercises: bundle.workoutExercises,
@@ -138,6 +142,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedSessionId: null,
       activeWorkoutCompletion: null,
       preferences: null,
+      gyms: [],
       templates: [],
       days: [],
       workoutExercises: [],

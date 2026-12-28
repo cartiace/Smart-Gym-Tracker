@@ -27,6 +27,7 @@ import { formatVolume, formatWeight } from '../lib/utils';
 export const AnalyticsPage: React.FC = () => {
   const {
     preferences,
+    gyms,
     sessions,
     completedExercises,
     completedSets,
@@ -37,16 +38,30 @@ export const AnalyticsPage: React.FC = () => {
 
   const unit = preferences?.weight_unit ?? 'kg';
   const [range, setRange] = useState<'all' | '30' | '90' | '180'>('all');
+  const [gymFilter, setGymFilter] = useState<string>('all');
   const rangeVal: number | 'all' = range === 'all' ? 'all' : Number(range);
 
+  const filteredSessions = useMemo(
+    () => (gymFilter === 'all' ? sessions : sessions.filter((s) => s.gym_id === gymFilter)),
+    [sessions, gymFilter]
+  );
+
+  const filteredPrs = useMemo(
+    () =>
+      gymFilter === 'all'
+        ? personalRecords
+        : personalRecords.filter((pr) => pr.gym_id === gymFilter || pr.gym_id === '__shared__'),
+    [personalRecords, gymFilter]
+  );
+
   const bundle = useMemo(
-    () => ({ sessions, completedExercises, completedSets, personalRecords, exercises }),
-    [sessions, completedExercises, completedSets, personalRecords, exercises]
+    () => ({ sessions: filteredSessions, completedExercises, completedSets, personalRecords: filteredPrs, exercises }),
+    [filteredSessions, completedExercises, completedSets, filteredPrs, exercises]
   );
 
   const summaries = useMemo(() => computeExerciseSummaries(bundle, rangeVal), [bundle, rangeVal]);
-  const weeklySeries = useMemo(() => computeWeeklyVolumeSeries(sessions, 8), [sessions]);
-  const consistency = useMemo(() => computeMonthlyConsistency(sessions, 6), [sessions]);
+  const weeklySeries = useMemo(() => computeWeeklyVolumeSeries(filteredSessions, 8), [filteredSessions]);
+  const consistency = useMemo(() => computeMonthlyConsistency(filteredSessions, 6), [filteredSessions]);
   const insights = useMemo(() => generateSmartInsights(bundle, unit), [bundle, unit]);
 
   const [selectedExId, setSelectedExId] = useState<string>('');
@@ -57,9 +72,9 @@ export const AnalyticsPage: React.FC = () => {
 
   const prRows = useMemo(() => {
     const exMap = new Map(exercises.map((e) => [e.id, e.name]));
-    const bestByKey = new Map<string, (typeof personalRecords)[number]>();
-    for (const pr of personalRecords) {
-      const k = `${pr.exercise_id}:${pr.record_type}`;
+    const bestByKey = new Map<string, (typeof filteredPrs)[number]>();
+    for (const pr of filteredPrs) {
+      const k = `${pr.gym_id}:${pr.exercise_id}:${pr.record_type}`;
       const existing = bestByKey.get(k);
       if (!existing || pr.value > existing.value) {
         bestByKey.set(k, pr);
@@ -68,7 +83,7 @@ export const AnalyticsPage: React.FC = () => {
     return Array.from(bestByKey.values())
       .map((pr) => ({ ...pr, exerciseName: exMap.get(pr.exercise_id) ?? 'Exercise' }))
       .sort((a, b) => new Date(b.achieved_at).getTime() - new Date(a.achieved_at).getTime());
-  }, [personalRecords, exercises]);
+  }, [filteredPrs, exercises]);
 
   if (!hasWorkouts) {
     return (
@@ -102,13 +117,25 @@ export const AnalyticsPage: React.FC = () => {
             Calculated exclusively from saved workout sessions
           </p>
         </div>
-        <div className="w-full sm:w-44">
-          <Select value={range} onChange={(e) => setRange(e.target.value as 'all' | '30' | '90' | '180')}>
-            <option value="all">All Time</option>
-            <option value="30">Last 30 Days</option>
-            <option value="90">Last 90 Days</option>
-            <option value="180">Last 180 Days</option>
-          </Select>
+        <div className="flex gap-2 w-full sm:w-auto">
+          {gyms.length > 1 && (
+            <div className="flex-1 sm:w-44">
+              <Select value={gymFilter} onChange={(e) => setGymFilter(e.target.value)}>
+                <option value="all">All Gyms</option>
+                {gyms.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </Select>
+            </div>
+          )}
+          <div className="flex-1 sm:w-40">
+            <Select value={range} onChange={(e) => setRange(e.target.value as 'all' | '30' | '90' | '180')}>
+              <option value="all">All Time</option>
+              <option value="30">Last 30 Days</option>
+              <option value="90">Last 90 Days</option>
+              <option value="180">Last 180 Days</option>
+            </Select>
+          </div>
         </div>
       </div>
 

@@ -53,6 +53,7 @@ import {
 } from '../db/repository';
 import { STARTER_BLUEPRINTS } from '../data/starter-blueprints';
 import { resolveCycleState } from '../lib/cycle-engine';
+import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../lib/gym-scope';
 import { formatTargetPattern } from '../lib/utils';
 import type { WorkoutDay, WorkoutDayType, WorkoutExercise, WorkoutTemplate } from '../types/domain';
 
@@ -95,7 +96,7 @@ export const WorkoutsPage: React.FC = () => {
 
   const cycle = useMemo(() => resolveCycleState(viewingTemplate, templateDays), [viewingTemplate, templateDays]);
   const exMap = useMemo(() => new Map(exercises.map((e) => [e.id, e])), [exercises]);
-  const progMap = useMemo(() => new Map(progressionSettings.map((p) => [p.exercise_id, p])), [progressionSettings]);
+  const activeGymId = preferences?.active_gym_id ?? null;
 
   // Modals
   const [templateModal, setTemplateModal] = useState<{ open: boolean; editing: WorkoutTemplate | null }>({ open: false, editing: null });
@@ -531,8 +532,11 @@ export const WorkoutsPage: React.FC = () => {
                                 ) : (
                                   dayWes.map((we, eIdx) => {
                                     const ex = exMap.get(we.exercise_id);
-                                    const prog = progMap.get(we.exercise_id);
                                     if (!ex) return null;
+                                    const gymKey = resolveProgressionGymKey(ex.equipment_type, activeGymId);
+                                    const prog = progressionSettings.find(
+                                      (p) => p.exercise_id === we.exercise_id && p.gym_id === gymKey
+                                    );
                                     const targetW = prog?.current_target_weight_kg ?? prog?.starting_weight_kg;
                                     const targetR = prog?.current_target_reps ?? prog?.min_reps ?? 8;
 
@@ -542,13 +546,18 @@ export const WorkoutsPage: React.FC = () => {
                                         className="p-3 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
                                       >
                                         <div className="min-w-0 flex-1">
-                                          <button
-                                            type="button"
-                                            onClick={() => navigate('exercise-detail', { exerciseId: ex.id })}
-                                            className="font-semibold text-sm text-[var(--text)] hover:text-[var(--accent)] text-left cursor-pointer"
-                                          >
-                                            {ex.name}
-                                          </button>
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <button
+                                              type="button"
+                                              onClick={() => navigate('exercise-detail', { exerciseId: ex.id })}
+                                              className="font-semibold text-sm text-[var(--text)] hover:text-[var(--accent)] text-left cursor-pointer"
+                                            >
+                                              {ex.name}
+                                            </button>
+                                            {isExerciseSharedAcrossGyms(ex.equipment_type) && (
+                                              <Badge variant="muted">Shared</Badge>
+                                            )}
+                                          </div>
                                           <div className="text-xs text-[var(--text-muted)] flex items-center gap-2 flex-wrap mt-0.5 tabular-nums">
                                             <span>{ex.primary_muscle_group}</span>
                                             <span>•</span>
@@ -816,6 +825,7 @@ export const WorkoutsPage: React.FC = () => {
         onClose={() => setSettingsModal((s) => ({ ...s, open: false }))}
         exerciseId={settingsModal.exerciseId}
         exerciseName={settingsModal.name}
+        gymId={activeGymId}
       />
 
       <ConfirmDialog

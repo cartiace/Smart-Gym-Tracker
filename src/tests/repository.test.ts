@@ -5,21 +5,29 @@ import {
   addExerciseToWorkoutDay,
   addWorkoutDay,
   completeWorkoutSession,
+  createGym,
   createLocalAccount,
   createTemplateFromBlueprint,
   createWorkoutTemplate,
   deleteWorkoutSession,
   deleteWorkoutTemplate,
+  ensureDefaultGym,
   exportUserBackup,
   exportUserSpreadsheet,
   exportWorkoutHistoryCsv,
   loadUserBundle,
+  makeSwappedExercisePermanent,
   overrideExerciseRecommendation,
   restoreUserBackup,
+  revertSwappedExerciseInActiveSession,
+  setActiveGym,
   setActiveWorkoutTemplate,
   startWorkoutSession,
+  swapExerciseInActiveSession,
+  switchActiveSessionGym,
   updateActiveSet,
 } from '../db/repository';
+import { SHARED_GYM_ID } from '../lib/gym-scope';
 
 describe('Full IndexedDB Relational Persistence & Integration', () => {
   beforeEach(async () => {
@@ -150,6 +158,7 @@ describe('Full IndexedDB Relational Persistence & Integration', () => {
     expect(xlsxExport.base64.length).toBeGreaterThan(200);
     expect(xlsxExport.sheetNames).toEqual([
       'Summary',
+      'Gyms',
       'Workouts',
       'Sets Log',
       'Progression Rules',
@@ -252,5 +261,142 @@ describe('Full IndexedDB Relational Persistence & Integration', () => {
     expect(bundle.personalRecords.length).toBe(0);
     expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press')?.current_target_weight_kg).toBeNull();
     expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press')?.current_target_reps).toBe(8);
+  });
+
+  it('supports session-only swap, revert, and permanent swap to Cable Hammer Curl', async () => {
+    const user = await createLocalAccount({
+      displayName: 'Swap Tester',
+      email: 'swap@smartgym.test',
+      password: 'securepassword123',
+    });
+
+    const split = await createWorkoutTemplate(user.id, { name: 'Pull Split', setActive: true });
+    const pull = await addWorkoutDay(user.id, split.id, { name: 'Pull', day_type: 'workout' });
+    await addExerciseToWorkoutDay(user.id, {
+      templateId: split.id,
+      workoutDayId: pull.id,
+      exerciseId: 'ex-hammer-curl',
+      targetSets: 3,
+      startingWeightKg: 15,
+    });
+
+    // Session 1: swap Dumbbell Hammer Curl -> Cable Hammer Curl (session-only)
+    const s1 = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: pull.id });
+    const ce1 = s1.exercises[0];
+    expect(ce1.exercise_id).toBe('ex-hammer-curl');
+
+    await swapExerciseInActiveSession(user.id, ce1.id, 'ex-cable-hammer-curl', false);
+    let bundle = await loadUserBundle(user.id);
+    const swapped = bundle.activeSession!.exercises[0];
+    expect(swapped.exercise_id).toBe('ex-cable-hammer-curl');
+    expect(swapped.replaced_exercise_name_snapshot).toBe('Dumbbell Hammer Curl');
+    // Must not inherit Dumbbell Hammer Curl's 15 kg target
+    expect(swapped.target_weight_kg_snapshot).toBeNull();
+
+    for (const s of swapped.sets) {
+      await updateActiveSet(user.id, s.id, { weight_kg: 25, reps: 8, is_completed: true });
+    }
+    await completeWorkoutSession(user.id, s1.id);
+
+    // Split default MUST STILL be Dumbbell Hammer Curl, and Cable progression saved separately
+    bundle = await loadUserBundle(user.id);
+    expect(bundle.workoutExercises[0].exercise_id).toBe('ex-hammer-curl');
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-cable-hammer-curl')?.current_target_weight_kg).toBe(25);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-cable-hammer-curl')?.current_target_reps).toBe(9);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-hammer-curl')?.current_target_weight_kg).toBe(15);
+
+    // Session 2: swap -> revert restores default; then swap -> make permanent updates split!
+    const s2 = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: pull.id });
+    expect(s2.exercises[0].exercise_id).toBe('ex-hammer-curl');
+    await swapExerciseInActiveSession(user.id, s2.exercises[0].id, 'ex-cable-hammer-curl', false);
+    await revertSwappedExerciseInActiveSession(user.id, s2.exercises[0].id);
+    bundle = await loadUserBundle(user.id);
+    expect(bundle.activeSession!.exercises[0].exercise_id).toBe('ex-hammer-curl');
+    expect(bundle.activeSession!.exercises[0].replaced_exercise_id_snapshot).toBeNull();
+
+    await swapExerciseInActiveSession(user.id, s2.exercises[0].id, 'ex-cable-hammer-curl', false);
+    await makeSwappedExercisePermanent(user.id, s2.exercises[0].id);
+    bundle = await loadUserBundle(user.id);
+    expect(bundle.workoutExercises[0].exercise_id).toBe('ex-cable-hammer-curl');
+    expect(bundle.activeSession!.exercises[0].replaced_exercise_id_snapshot).toBeNull();
+  });
+
+  it('tracks cables/machines per gym while sharing Dumbbell & Barbell across all gyms', async () => {
+    const user = await createLocalAccount({
+      displayName: 'Travel Lifter',
+      email: 'travel@smartgym.test',
+      password: 'securepassword123',
+    });
+
+    const gymA = await ensureDefaultGym(user.id);
+    const gymB = await createGym(user.id, { name: 'Office Gym', setActive: false });
+
+    const split = await createWorkoutTemplate(user.id, { name: 'Hybrid', setActive: true });
+    const day = await addWorkoutDay(user.id, split.id, { name: 'Upper', day_type: 'workout' });
+    await addExerciseToWorkoutDay(user.id, { templateId: split.id, workoutDayId: day.id, exerciseId: 'ex-lat-pulldown', targetSets: 3 });
+    await addExerciseToWorkoutDay(user.id, { templateId: split.id, workoutDayId: day.id, exerciseId: 'ex-barbell-bench-press', targetSets: 3, startingWeightKg: 40 });
+    await addExerciseToWorkoutDay(user.id, { templateId: split.id, workoutDayId: day.id, exerciseId: 'ex-hammer-curl', targetSets: 3, startingWeightKg: 15 });
+
+    // Workout 1 at Gym A
+    const sA = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: day.id, gymId: gymA.id });
+    for (const ce of sA.exercises) {
+      const w = ce.exercise_id === 'ex-lat-pulldown' ? 60 : ce.exercise_id === 'ex-barbell-bench-press' ? 40 : 15;
+      for (const s of ce.sets) await updateActiveSet(user.id, s.id, { weight_kg: w, reps: 8, is_completed: true });
+    }
+    await completeWorkoutSession(user.id, sA.id);
+
+    // Switch to Gym B and start Workout 2
+    await setActiveGym(user.id, gymB.id);
+    const sB = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: day.id, gymId: gymB.id });
+
+    const latB = sB.exercises.find((e) => e.exercise_id === 'ex-lat-pulldown')!;
+    const benchB = sB.exercises.find((e) => e.exercise_id === 'ex-barbell-bench-press')!;
+    const hammerB = sB.exercises.find((e) => e.exercise_id === 'ex-hammer-curl')!;
+
+    // Cable (Lat Pulldown) MUST be isolated at Gym B (no previous, null target)
+    expect(latB.previous_summary_snapshot).toBeNull();
+    expect(latB.target_weight_kg_snapshot).toBeNull();
+
+    // Barbell & Dumbbell MUST be shared across both gyms!
+    expect(benchB.target_weight_kg_snapshot).toBe(40);
+    expect(benchB.target_reps_snapshot).toBe(9);
+    expect(hammerB.target_weight_kg_snapshot).toBe(15);
+    expect(hammerB.target_reps_snapshot).toBe(9);
+
+    for (const s of latB.sets) await updateActiveSet(user.id, s.id, { weight_kg: 35, reps: 8, is_completed: true });
+    for (const s of benchB.sets) await updateActiveSet(user.id, s.id, { weight_kg: 40, reps: 9, is_completed: true });
+    for (const s of hammerB.sets) await updateActiveSet(user.id, s.id, { weight_kg: 15, reps: 9, is_completed: true });
+    await completeWorkoutSession(user.id, sB.id);
+
+    let bundle = await loadUserBundle(user.id);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-lat-pulldown' && p.gym_id === gymA.id)?.current_target_weight_kg).toBe(60);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-lat-pulldown' && p.gym_id === gymB.id)?.current_target_weight_kg).toBe(35);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press' && p.gym_id === SHARED_GYM_ID)?.current_target_reps).toBe(10);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-hammer-curl' && p.gym_id === SHARED_GYM_ID)?.current_target_reps).toBe(10);
+
+    // Deleting Gym B session must roll back Gym B cable & shared bench/curl WITHOUT touching Gym A cable!
+    await deleteWorkoutSession(user.id, sB.id);
+    bundle = await loadUserBundle(user.id);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-lat-pulldown' && p.gym_id === gymA.id)?.current_target_weight_kg).toBe(60);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-lat-pulldown' && p.gym_id === gymB.id)?.current_target_weight_kg).toBeNull();
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press' && p.gym_id === SHARED_GYM_ID)?.current_target_reps).toBe(9);
+
+    // Test mid-session gym switching refreshes cable target only
+    const sSwitch = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: day.id, gymId: gymB.id });
+    expect(sSwitch.exercises.find((e) => e.exercise_id === 'ex-lat-pulldown')?.target_weight_kg_snapshot).toBeNull();
+    await switchActiveSessionGym(user.id, sSwitch.id, gymA.id);
+    bundle = await loadUserBundle(user.id);
+    expect(bundle.activeSession!.gym_id).toBe(gymA.id);
+    expect(bundle.activeSession!.exercises.find((e) => e.exercise_id === 'ex-lat-pulldown')?.target_weight_kg_snapshot).toBe(60);
+    expect(bundle.activeSession!.exercises.find((e) => e.exercise_id === 'ex-barbell-bench-press')?.target_reps_snapshot).toBe(9);
+
+    // Test backward-compatible v1 backup restore (without gyms array or gym_id fields)
+    const v1Backup = await exportUserBackup(user);
+    delete (v1Backup as { gyms?: unknown }).gyms;
+    v1Backup.schema_version = 1;
+    await restoreUserBackup(user.id, JSON.stringify(v1Backup));
+    bundle = await loadUserBundle(user.id);
+    expect(bundle.gyms.length).toBeGreaterThanOrEqual(1);
+    expect(bundle.sessions.filter((s) => s.status === 'completed').length).toBe(1);
   });
 });

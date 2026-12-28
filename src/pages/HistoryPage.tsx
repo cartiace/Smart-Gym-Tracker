@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Clock, Calendar, ArrowLeftRight, Moon, Dumbbell, History as HistoryIcon, Trash2 } from 'lucide-react';
+import { Search, Clock, Calendar, ArrowLeftRight, Moon, Dumbbell, History as HistoryIcon, Trash2, MapPin } from 'lucide-react';
 import { Card, Input, Select, Badge, Modal, Button, EmptyState, ConfirmDialog } from '../components/ui/primitives';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
@@ -16,6 +16,7 @@ export const HistoryPage: React.FC = () => {
   const currentUser = useAuthStore((s) => s.currentUser);
   const {
     sessions,
+    gyms,
     completedExercises,
     completedSets,
     preferences,
@@ -27,6 +28,7 @@ export const HistoryPage: React.FC = () => {
 
   const unit = preferences?.weight_unit ?? 'kg';
   const [query, setQuery] = useState('');
+  const [gymFilter, setGymFilter] = useState('All');
   const [blockFilter, setBlockFilter] = useState('All');
   const [dateFilter, setDateFilter] = useState<'all' | '7' | '30' | '90'>('all');
   const [compareIds, setCompareIds] = useState<string[]>([]);
@@ -50,6 +52,7 @@ export const HistoryPage: React.FC = () => {
     const q = query.trim().toLowerCase();
     const now = Date.now();
     return completedSessions.filter((s) => {
+      if (gymFilter !== 'All' && s.gym_id !== gymFilter) return false;
       if (blockFilter !== 'All' && s.workout_day_name_snapshot !== blockFilter) return false;
       if (dateFilter !== 'all') {
         const cutoff = now - Number(dateFilter) * 86_400_000;
@@ -65,7 +68,7 @@ export const HistoryPage: React.FC = () => {
         exNames.some((n) => n.includes(q))
       );
     });
-  }, [completedSessions, completedExercises, query, blockFilter, dateFilter]);
+  }, [completedSessions, completedExercises, query, gymFilter, blockFilter, dateFilter]);
 
   const activeDetailSession = useMemo(() => {
     if (!selectedSessionId) return null;
@@ -113,7 +116,7 @@ export const HistoryPage: React.FC = () => {
       </div>
 
       {/* Search & Filters */}
-      <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_auto] gap-2.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_auto_auto_auto] gap-2.5">
         <div className="relative">
           <Search className="h-4 w-4 text-[var(--text-dim)] absolute left-3.5 top-1/2 -translate-y-1/2" />
           <Input
@@ -123,6 +126,14 @@ export const HistoryPage: React.FC = () => {
             className="pl-10"
           />
         </div>
+        {gyms.length > 1 && (
+          <Select value={gymFilter} onChange={(e) => setGymFilter(e.target.value)}>
+            <option value="All">All Gyms</option>
+            {gyms.map((g) => (
+              <option key={g.id} value={g.id}>{g.name}</option>
+            ))}
+          </Select>
+        )}
         <Select value={blockFilter} onChange={(e) => setBlockFilter(e.target.value)}>
           <option value="All">All Blocks</option>
           {blockNames.map((b) => (
@@ -172,6 +183,11 @@ export const HistoryPage: React.FC = () => {
                         {s.workout_day_name_snapshot}
                       </span>
                       <Badge variant="muted">{s.template_name_snapshot}</Badge>
+                      {s.gym_name_snapshot && gyms.length > 1 && (
+                        <Badge variant="info">
+                          <MapPin className="h-3 w-3" /> {s.gym_name_snapshot}
+                        </Badge>
+                      )}
                       {s.workout_type === 'rest' && (
                         <Badge variant="info"><Moon className="h-3 w-3" /> Rest</Badge>
                       )}
@@ -253,7 +269,7 @@ export const HistoryPage: React.FC = () => {
         title={activeDetailSession?.workout_day_name_snapshot ?? 'Workout Details'}
         description={
           activeDetailSession
-            ? `${activeDetailSession.template_name_snapshot} • ${formatDateTime(activeDetailSession.completed_at ?? activeDetailSession.started_at)}`
+            ? `${activeDetailSession.gym_name_snapshot ? `${activeDetailSession.gym_name_snapshot} • ` : ''}${activeDetailSession.template_name_snapshot} • ${formatDateTime(activeDetailSession.completed_at ?? activeDetailSession.started_at)}`
             : undefined
         }
         maxWidthClass="max-w-xl"
@@ -291,7 +307,7 @@ export const HistoryPage: React.FC = () => {
             <div className="space-y-3">
               {activeDetailSession.exercises.map((ce) => (
                 <div key={ce.id} className="rounded-xl bg-[var(--surface-2)] border border-[var(--border)] p-3.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <button
                       type="button"
                       onClick={() => navigate('exercise-detail', { exerciseId: ce.exercise_id })}
@@ -299,7 +315,12 @@ export const HistoryPage: React.FC = () => {
                     >
                       <Dumbbell className="h-3.5 w-3.5 text-[var(--accent)]" /> {ce.exercise_name_snapshot}
                     </button>
-                    {ce.status === 'skipped' && <Badge variant="muted">Skipped</Badge>}
+                    <div className="flex items-center gap-1.5">
+                      {ce.replaced_exercise_name_snapshot && (
+                        <Badge variant="accent">Swapped from {ce.replaced_exercise_name_snapshot}</Badge>
+                      )}
+                      {ce.status === 'skipped' && <Badge variant="muted">Skipped</Badge>}
+                    </div>
                   </div>
                   <div className="text-xs text-[var(--text-muted)] tabular-nums">
                     {formatSetsInline(ce.sets.filter((s) => !s.is_warmup), unit)}

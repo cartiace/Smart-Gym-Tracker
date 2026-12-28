@@ -6,6 +6,7 @@ import type {
   CompletedSet,
   Exercise,
   ExerciseProgressionHistory,
+  Gym,
   HydratedWorkoutSession,
   PersonalRecord,
   PreviousPerformanceSnapshot,
@@ -27,9 +28,11 @@ import { computeNextCycleCursor } from '../lib/cycle-engine';
 import { detectNewPersonalRecords } from '../lib/analytics-engine';
 import { getSupabaseClient } from '../lib/supabase';
 import { backupPayloadSchema } from '../lib/validation';
+import { isExerciseSharedAcrossGyms, resolveProgressionGymKey, SHARED_GYM_ID } from '../lib/gym-scope';
 
 export interface UserSnapshotBundle {
   preferences: UserPreferences;
+  gyms: Gym[];
   templates: WorkoutTemplate[];
   days: WorkoutDay[];
   workoutExercises: WorkoutExercise[];
@@ -54,6 +57,7 @@ const DEFAULT_PREFS_VALUES = {
   vibration_enabled: true,
   theme: 'dark' as const,
   active_template_id: null,
+  active_gym_id: null,
   last_completed_day_id: null,
 };
 
@@ -76,6 +80,106 @@ export async function ensureUserPreferences(userId: string): Promise<UserPrefere
   };
   await db.user_preferences.put(prefs);
   return prefs;
+}
+
+export async function ensureDefaultGym(userId: string): Promise<Gym> {
+  const existing = await db.gyms.where('user_id').equals(userId).toArray();
+  if (existing.length > 0) {
+    return existing.find((g) => g.is_default) ?? existing[0];
+  }
+
+  const ts = nowIso();
+  const gym: Gym = {
+    id: createId(),
+    user_id: userId,
+    name: 'Main Gym',
+    is_default: true,
+    notes: '',
+    created_at: ts,
+    updated_at: ts,
+  };
+  await db.gyms.put(gym);
+  const prefs = await ensureUserPreferences(userId);
+  if (!prefs.active_gym_id) {
+    await db.user_preferences.put({ ...prefs, active_gym_id: gym.id, updated_at: ts });
+  }
+  return gym;
+}
+
+export async function createGym(
+  userId: string,
+  params: { name: string; notes?: string; setActive?: boolean }
+): Promise<Gym> {
+  const existing = await db.gyms.where('user_id').equals(userId).toArray();
+  const ts = nowIso();
+  const gym: Gym = {
+    id: createId(),
+    user_id: userId,
+    name: params.name.trim(),
+    is_default: existing.length === 0,
+    notes: (params.notes ?? '').trim(),
+    created_at: ts,
+    updated_at: ts,
+  };
+  await db.transaction('rw', db.gyms, db.user_preferences, async () => {
+    await db.gyms.put(gym);
+    if (params.setActive || existing.length === 0) {
+      const prefs = await ensureUserPreferences(userId);
+      await db.user_preferences.put({ ...prefs, active_gym_id: gym.id, updated_at: ts });
+    }
+  });
+  return gym;
+}
+
+export async function updateGym(
+  userId: string,
+  gymId: string,
+  patch: Partial<Pick<Gym, 'name' | 'notes' | 'is_default'>>
+): Promise<void> {
+  const existing = await db.gyms.get(gymId);
+  if (!existing || existing.user_id !== userId) throw new Error('Gym not found');
+  const ts = nowIso();
+  await db.transaction('rw', db.gyms, async () => {
+    if (patch.is_default) {
+      const all = await db.gyms.where('user_id').equals(userId).toArray();
+      for (const g of all) {
+        if (g.id !== gymId && g.is_default) {
+          await db.gyms.update(g.id, { is_default: false, updated_at: ts });
+        }
+      }
+    }
+    await db.gyms.update(gymId, { ...patch, updated_at: ts });
+  });
+}
+
+export async function setActiveGym(userId: string, gymId: string): Promise<void> {
+  const gym = await db.gyms.get(gymId);
+  if (!gym || gym.user_id !== userId) throw new Error('Gym not found');
+  const prefs = await ensureUserPreferences(userId);
+  await db.user_preferences.put({ ...prefs, active_gym_id: gymId, updated_at: nowIso() });
+}
+
+export async function deleteGym(userId: string, gymId: string): Promise<void> {
+  const target = await db.gyms.get(gymId);
+  if (!target || target.user_id !== userId) return;
+  const all = await db.gyms.where('user_id').equals(userId).toArray();
+  if (all.length <= 1) {
+    throw new Error('You must keep at least one gym profile.');
+  }
+  const ts = nowIso();
+  await db.transaction('rw', db.gyms, db.user_preferences, async () => {
+    await db.gyms.delete(gymId);
+    const remaining = all.filter((g) => g.id !== gymId);
+    const fallback = remaining.find((g) => g.is_default) ?? remaining[0];
+    if (target.is_default && fallback) {
+      await db.gyms.update(fallback.id, { is_default: true, updated_at: ts });
+    }
+    const prefs = await ensureUserPreferences(userId);
+    if (prefs.active_gym_id === gymId && fallback) {
+      await db.user_preferences.put({ ...prefs, active_gym_id: fallback.id, updated_at: ts });
+    }
+    // Historical workout sessions keep gym_name_snapshot permanently.
+  });
 }
 
 export async function getOrCreateGuestUser(): Promise<User> {
@@ -185,8 +289,10 @@ export async function updateUserDisplayName(userId: string, displayName: string)
 
 export async function loadUserBundle(userId: string): Promise<UserSnapshotBundle> {
   await ensureSeedExercises();
+  const defaultGym = await ensureDefaultGym(userId);
   const [
-    preferences,
+    preferencesRaw,
+    gyms,
     templates,
     days,
     workoutExercises,
@@ -199,6 +305,7 @@ export async function loadUserBundle(userId: string): Promise<UserSnapshotBundle
     personalRecords,
   ] = await Promise.all([
     ensureUserPreferences(userId),
+    db.gyms.where('user_id').equals(userId).toArray(),
     db.workout_templates.where('user_id').equals(userId).toArray(),
     db.workout_days.where('user_id').equals(userId).toArray(),
     db.workout_exercises.where('user_id').equals(userId).toArray(),
@@ -211,6 +318,13 @@ export async function loadUserBundle(userId: string): Promise<UserSnapshotBundle
     db.personal_records.where('user_id').equals(userId).toArray(),
   ]);
 
+  let preferences = preferencesRaw;
+  if (!preferences.active_gym_id || !gyms.some((g) => g.id === preferences.active_gym_id)) {
+    preferences = { ...preferences, active_gym_id: defaultGym.id, updated_at: nowIso() };
+    await db.user_preferences.put(preferences);
+  }
+
+  gyms.sort((a, b) => Number(b.is_default) - Number(a.is_default) || a.created_at.localeCompare(b.created_at));
   templates.sort((a, b) => a.created_at.localeCompare(b.created_at));
   days.sort((a, b) => a.order_index - b.order_index);
   workoutExercises.sort((a, b) => a.order_index - b.order_index);
@@ -227,6 +341,7 @@ export async function loadUserBundle(userId: string): Promise<UserSnapshotBundle
 
   return {
     preferences,
+    gyms,
     templates,
     days,
     workoutExercises,
@@ -623,6 +738,9 @@ export async function addExerciseToWorkoutDay(
   const day = await db.workout_days.get(params.workoutDayId);
   if (!day || day.user_id !== userId) throw new Error('Workout block not found');
   const prefs = await ensureUserPreferences(userId);
+  const defaultGym = await ensureDefaultGym(userId);
+  const ex = await db.exercises.get(params.exerciseId);
+  const gymKey = resolveProgressionGymKey(ex?.equipment_type, prefs.active_gym_id ?? defaultGym.id);
   const existing = await db.workout_exercises.where('workout_day_id').equals(params.workoutDayId).toArray();
 
   const ts = nowIso();
@@ -644,13 +762,14 @@ export async function addExerciseToWorkoutDay(
   await db.transaction('rw', db.workout_exercises, db.progression_settings, async () => {
     await db.workout_exercises.put(we);
     const prog = await db.progression_settings
-      .where('[user_id+exercise_id]')
-      .equals([userId, params.exerciseId])
+      .where('[user_id+gym_id+exercise_id]')
+      .equals([userId, gymKey, params.exerciseId])
       .first();
     if (!prog) {
       await db.progression_settings.put({
         id: createId(),
         user_id: userId,
+        gym_id: gymKey,
         exercise_id: params.exerciseId,
         enabled: DEFAULT_PROGRESSION_CONFIG.enabled,
         method: 'all_sets_together',
@@ -813,28 +932,45 @@ export async function deleteCustomExercise(userId: string, exerciseId: string): 
 
 export async function getOrCreateProgressionSettings(
   userId: string,
-  exerciseId: string
+  exerciseId: string,
+  gymIdOverride?: string | null
 ): Promise<ProgressionSettings> {
+  await ensureSeedExercises();
+  const [ex, prefs, defaultGym] = await Promise.all([
+    db.exercises.get(exerciseId),
+    ensureUserPreferences(userId),
+    ensureDefaultGym(userId),
+  ]);
+  const gymKey = resolveProgressionGymKey(ex?.equipment_type, gymIdOverride ?? prefs.active_gym_id ?? defaultGym.id);
+
   const existing = await db.progression_settings
-    .where('[user_id+exercise_id]')
-    .equals([userId, exerciseId])
+    .where('[user_id+gym_id+exercise_id]')
+    .equals([userId, gymKey, exerciseId])
     .first();
   if (existing) return existing;
 
-  const prefs = await ensureUserPreferences(userId);
+  // For a new gym on a machine/cable exercise, borrow rule preferences (rep range/increment/sets)
+  // from any existing record for this exercise, but NEVER copy the old gym's working weight!
+  const ruleTemplate = await db.progression_settings
+    .where('user_id')
+    .equals(userId)
+    .and((p) => p.exercise_id === exerciseId)
+    .first();
+
   const created: ProgressionSettings = {
     id: createId(),
     user_id: userId,
+    gym_id: gymKey,
     exercise_id: exerciseId,
-    enabled: true,
+    enabled: ruleTemplate?.enabled ?? true,
     method: 'all_sets_together',
-    min_reps: prefs.default_min_reps,
-    max_reps: prefs.default_max_reps,
-    weight_increment_kg: prefs.default_weight_increment_kg,
-    default_sets: 3,
+    min_reps: ruleTemplate?.min_reps ?? prefs.default_min_reps,
+    max_reps: ruleTemplate?.max_reps ?? prefs.default_max_reps,
+    weight_increment_kg: ruleTemplate?.weight_increment_kg ?? prefs.default_weight_increment_kg,
+    default_sets: ruleTemplate?.default_sets ?? 3,
     starting_weight_kg: null,
     current_target_weight_kg: null,
-    current_target_reps: prefs.default_min_reps,
+    current_target_reps: ruleTemplate?.min_reps ?? prefs.default_min_reps,
     manual_override: false,
     manual_override_reason: null,
     last_recommendation_reason: null,
@@ -853,9 +989,10 @@ export async function updateProgressionSettings(
       ProgressionSettings,
       'enabled' | 'min_reps' | 'max_reps' | 'weight_increment_kg' | 'default_sets' | 'starting_weight_kg'
     >
-  >
+  >,
+  gymIdOverride?: string | null
 ): Promise<ProgressionSettings> {
-  const existing = await getOrCreateProgressionSettings(userId, exerciseId);
+  const existing = await getOrCreateProgressionSettings(userId, exerciseId, gymIdOverride);
   const nextMin = patch.min_reps ?? existing.min_reps;
   const nextMax = Math.max(nextMin, patch.max_reps ?? existing.max_reps);
   const nextTargetWeight =
@@ -880,9 +1017,10 @@ export async function updateProgressionSettings(
 export async function overrideExerciseRecommendation(
   userId: string,
   exerciseId: string,
-  params: { weight_kg: number; reps: number; reason?: string }
+  params: { weight_kg: number; reps: number; reason?: string },
+  gymIdOverride?: string | null
 ): Promise<ProgressionSettings> {
-  const existing = await getOrCreateProgressionSettings(userId, exerciseId);
+  const existing = await getOrCreateProgressionSettings(userId, exerciseId, gymIdOverride);
   const ts = nowIso();
   const reasonText = params.reason?.trim() || 'Manual target override';
   const weightKg = roundWeight(params.weight_kg);
@@ -905,6 +1043,7 @@ export async function overrideExerciseRecommendation(
     await db.exercise_progression_history.put({
       id: createId(),
       user_id: userId,
+      gym_id: existing.gym_id,
       exercise_id: exerciseId,
       session_id: null,
       completed_exercise_id: null,
@@ -932,12 +1071,26 @@ export async function overrideExerciseRecommendation(
 export async function getPreviousPerformance(
   userId: string,
   exerciseId: string,
-  excludeSessionId?: string
+  excludeSessionId?: string,
+  gymIdOverride?: string | null
 ): Promise<PreviousPerformanceSnapshot | null> {
+  const [ex, prefs, defaultGym] = await Promise.all([
+    db.exercises.get(exerciseId),
+    ensureUserPreferences(userId),
+    ensureDefaultGym(userId),
+  ]);
+  const shared = isExerciseSharedAcrossGyms(ex?.equipment_type);
+  const targetGymId = gymIdOverride ?? prefs.active_gym_id ?? defaultGym.id;
+
   const completedSessions = await db.workout_sessions
     .where('user_id')
     .equals(userId)
-    .and((s) => s.status === 'completed' && s.id !== excludeSessionId)
+    .and(
+      (s) =>
+        s.status === 'completed' &&
+        s.id !== excludeSessionId &&
+        (shared || !targetGymId || s.gym_id === targetGymId)
+    )
     .toArray();
 
   if (completedSessions.length === 0) return null;
@@ -985,7 +1138,7 @@ export async function getPreviousPerformance(
 
 export async function startWorkoutSession(
   userId: string,
-  params: { templateId?: string | null; workoutDayId?: string | null; customName?: string }
+  params: { templateId?: string | null; workoutDayId?: string | null; customName?: string; gymId?: string | null }
 ): Promise<HydratedWorkoutSession> {
   // Recover existing active/paused session instead of clobbering it
   const existingActive = await db.workout_sessions
@@ -1001,12 +1154,21 @@ export async function startWorkoutSession(
   }
 
   const ts = nowIso();
-  const template = params.templateId ? await db.workout_templates.get(params.templateId) : null;
-  const day = params.workoutDayId ? await db.workout_days.get(params.workoutDayId) : null;
+  const [template, day, prefs, defaultGym] = await Promise.all([
+    params.templateId ? db.workout_templates.get(params.templateId) : Promise.resolve(null),
+    params.workoutDayId ? db.workout_days.get(params.workoutDayId) : Promise.resolve(null),
+    ensureUserPreferences(userId),
+    ensureDefaultGym(userId),
+  ]);
+
+  const resolvedGymId = params.gymId ?? prefs.active_gym_id ?? defaultGym.id;
+  const gymObj = (await db.gyms.get(resolvedGymId)) ?? defaultGym;
 
   const session: WorkoutSession = {
     id: createId(),
     user_id: userId,
+    gym_id: gymObj.id,
+    gym_name_snapshot: gymObj.name,
     template_id: template?.id ?? null,
     template_name_snapshot: template?.name ?? 'Quick Workout',
     workout_day_id: day?.id ?? null,
@@ -1037,8 +1199,8 @@ export async function startWorkoutSession(
       const we = wes[i];
       const ex = await db.exercises.get(we.exercise_id);
       if (!ex) continue;
-      const prog = await getOrCreateProgressionSettings(userId, ex.id);
-      const prev = await getPreviousPerformance(userId, ex.id);
+      const prog = await getOrCreateProgressionSettings(userId, ex.id, gymObj.id);
+      const prev = await getPreviousPerformance(userId, ex.id, undefined, gymObj.id);
       const targetWeight: number | null =
         prog.current_target_weight_kg ??
         prog.starting_weight_kg ??
@@ -1112,9 +1274,13 @@ export async function logRestDayComplete(
   }
 
   const ts = nowIso();
+  const [prefs, defaultGym] = await Promise.all([ensureUserPreferences(userId), ensureDefaultGym(userId)]);
+  const gymObj = (prefs.active_gym_id ? await db.gyms.get(prefs.active_gym_id) : null) ?? defaultGym;
   const session: WorkoutSession = {
     id: createId(),
     user_id: userId,
+    gym_id: gymObj.id,
+    gym_name_snapshot: gymObj.name,
     template_id: template.id,
     template_name_snapshot: template.name,
     workout_day_id: day.id,
@@ -1161,9 +1327,13 @@ export async function logUnscheduledRestDay(
   notes = ''
 ): Promise<WorkoutSession> {
   const ts = nowIso();
+  const [prefs, defaultGym] = await Promise.all([ensureUserPreferences(userId), ensureDefaultGym(userId)]);
+  const gymObj = (prefs.active_gym_id ? await db.gyms.get(prefs.active_gym_id) : null) ?? defaultGym;
   const session: WorkoutSession = {
     id: createId(),
     user_id: userId,
+    gym_id: gymObj.id,
+    gym_name_snapshot: gymObj.name,
     template_id: null,
     template_name_snapshot: templateNameSnapshot,
     workout_day_id: null,
@@ -1197,8 +1367,8 @@ export async function addExerciseToActiveSession(
   const ex = await db.exercises.get(exerciseId);
   if (!ex) return;
 
-  const prog = await getOrCreateProgressionSettings(userId, exerciseId);
-  const prev = await getPreviousPerformance(userId, exerciseId, sessionId);
+  const prog = await getOrCreateProgressionSettings(userId, exerciseId, session.gym_id);
+  const prev = await getPreviousPerformance(userId, exerciseId, sessionId, session.gym_id);
   const existingCes = await db.completed_exercises.where('session_id').equals(sessionId).toArray();
   const prescribed = Math.max(1, targetSetsOverride ?? prog.default_sets ?? 3);
   const targetWeight: number | null =
@@ -1255,6 +1425,188 @@ export async function addExerciseToActiveSession(
       updated_at: ts,
     });
   });
+}
+
+export async function switchActiveSessionGym(
+  userId: string,
+  sessionId: string,
+  newGymId: string
+): Promise<void> {
+  const session = await db.workout_sessions.get(sessionId);
+  const gym = await db.gyms.get(newGymId);
+  if (!session || session.user_id !== userId || !gym || gym.user_id !== userId) return;
+  if (session.status === 'completed' || session.gym_id === newGymId) return;
+
+  const ts = nowIso();
+  const ces = await db.completed_exercises.where('session_id').equals(sessionId).toArray();
+
+  await db.workout_sessions.update(sessionId, {
+    gym_id: gym.id,
+    gym_name_snapshot: gym.name,
+    updated_at: ts,
+  });
+
+  // Also remember this gym as active for future workouts
+  const prefs = await ensureUserPreferences(userId);
+  await db.user_preferences.put({ ...prefs, active_gym_id: gym.id, updated_at: ts });
+
+  // Refresh targets/previous performance for gym-specific exercises only (leave Dumbbell/Barbell untouched)
+  for (const ce of ces) {
+    if (isExerciseSharedAcrossGyms(ce.equipment_type_snapshot)) continue;
+    const prog = await getOrCreateProgressionSettings(userId, ce.exercise_id, gym.id);
+    const prev = await getPreviousPerformance(userId, ce.exercise_id, sessionId, gym.id);
+    const targetWeight: number | null =
+      prog.current_target_weight_kg ??
+      prog.starting_weight_kg ??
+      prev?.sets.find((s) => s.is_completed && !s.is_skipped)?.weight_kg ??
+      null;
+    const targetReps = prog.current_target_reps || prog.min_reps;
+
+    await db.completed_exercises.update(ce.id, {
+      target_weight_kg_snapshot: targetWeight,
+      target_reps_snapshot: targetReps,
+      previous_summary_snapshot: prev,
+      updated_at: ts,
+    });
+
+    const sets = await db.completed_sets.where('completed_exercise_id').equals(ce.id).toArray();
+    for (const s of sets) {
+      if (!s.is_completed && !s.is_skipped) {
+        await db.completed_sets.update(s.id, {
+          weight_kg: roundWeight(targetWeight ?? 0),
+          reps: targetReps,
+          updated_at: ts,
+        });
+      }
+    }
+  }
+}
+
+export async function swapExerciseInActiveSession(
+  userId: string,
+  completedExerciseId: string,
+  newExerciseId: string,
+  makePermanent = false
+): Promise<void> {
+  const ce = await db.completed_exercises.get(completedExerciseId);
+  if (!ce || ce.user_id !== userId) return;
+  const session = await db.workout_sessions.get(ce.session_id);
+  if (!session || session.user_id !== userId || session.status === 'completed') return;
+  const newEx = await db.exercises.get(newExerciseId);
+  if (!newEx || ce.exercise_id === newExerciseId) return;
+
+  const prog = await getOrCreateProgressionSettings(userId, newExerciseId, session.gym_id);
+  const prev = await getPreviousPerformance(userId, newExerciseId, session.id, session.gym_id);
+  const targetWeight: number | null =
+    prog.current_target_weight_kg ??
+    prog.starting_weight_kg ??
+    prev?.sets.find((s) => s.is_completed && !s.is_skipped)?.weight_kg ??
+    null;
+  const targetReps = prog.current_target_reps || prog.min_reps;
+
+  const originalId = ce.replaced_exercise_id_snapshot ?? ce.exercise_id;
+  const originalName = ce.replaced_exercise_name_snapshot ?? ce.exercise_name_snapshot;
+  const isBackToOriginal = newExerciseId === originalId;
+
+  const ts = nowIso();
+  await db.transaction(
+    'rw',
+    [db.completed_exercises, db.completed_sets, db.workout_exercises, db.workout_sessions],
+    async () => {
+      if (makePermanent && session.workout_day_id) {
+        const dayWes = await db.workout_exercises
+          .where('workout_day_id')
+          .equals(session.workout_day_id)
+          .and((we) => we.user_id === userId)
+          .toArray();
+        const match = dayWes.find((we) => we.exercise_id === originalId || we.exercise_id === ce.exercise_id);
+        if (match) {
+          await db.workout_exercises.update(match.id, {
+            exercise_id: newExerciseId,
+            updated_at: ts,
+          });
+        }
+      }
+
+      await db.completed_exercises.update(ce.id, {
+        exercise_id: newEx.id,
+        exercise_name_snapshot: newEx.name,
+        primary_muscle_group_snapshot: newEx.primary_muscle_group,
+        equipment_type_snapshot: newEx.equipment_type,
+        replaced_exercise_id_snapshot: makePermanent || isBackToOriginal ? null : originalId,
+        replaced_exercise_name_snapshot: makePermanent || isBackToOriginal ? null : originalName,
+        target_weight_kg_snapshot: targetWeight,
+        target_reps_snapshot: targetReps,
+        previous_summary_snapshot: prev,
+        status: 'pending',
+        updated_at: ts,
+      });
+
+      const sets = (
+        await db.completed_sets.where('completed_exercise_id').equals(ce.id).toArray()
+      ).sort((a, b) => a.set_number - b.set_number);
+
+      for (const s of sets) {
+        await db.completed_sets.update(s.id, {
+          exercise_id: newEx.id,
+          weight_kg: roundWeight(targetWeight ?? 0),
+          reps: targetReps,
+          is_completed: false,
+          is_skipped: false,
+          completed_at: null,
+          updated_at: ts,
+        });
+      }
+
+      await db.workout_sessions.update(session.id, { updated_at: ts });
+    }
+  );
+}
+
+export async function revertSwappedExerciseInActiveSession(
+  userId: string,
+  completedExerciseId: string
+): Promise<void> {
+  const ce = await db.completed_exercises.get(completedExerciseId);
+  if (!ce || ce.user_id !== userId || !ce.replaced_exercise_id_snapshot) return;
+  await swapExerciseInActiveSession(userId, completedExerciseId, ce.replaced_exercise_id_snapshot, false);
+}
+
+export async function makeSwappedExercisePermanent(
+  userId: string,
+  completedExerciseId: string
+): Promise<boolean> {
+  const ce = await db.completed_exercises.get(completedExerciseId);
+  if (!ce || ce.user_id !== userId || !ce.replaced_exercise_id_snapshot) return false;
+  const session = await db.workout_sessions.get(ce.session_id);
+  if (!session || session.user_id !== userId || !session.workout_day_id) return false;
+
+  const ts = nowIso();
+  const originalId = ce.replaced_exercise_id_snapshot;
+  let updated = false;
+
+  await db.transaction('rw', [db.workout_exercises, db.completed_exercises], async () => {
+    const dayWes = await db.workout_exercises
+      .where('workout_day_id')
+      .equals(session.workout_day_id!)
+      .and((we) => we.user_id === userId)
+      .toArray();
+    const match = dayWes.find((we) => we.exercise_id === originalId);
+    if (match) {
+      await db.workout_exercises.update(match.id, {
+        exercise_id: ce.exercise_id,
+        updated_at: ts,
+      });
+      updated = true;
+    }
+    await db.completed_exercises.update(ce.id, {
+      replaced_exercise_id_snapshot: null,
+      replaced_exercise_name_snapshot: null,
+      updated_at: ts,
+    });
+  });
+
+  return updated;
 }
 
 export async function removeExerciseFromActiveSession(
@@ -1472,13 +1824,15 @@ export async function deleteWorkoutSession(userId: string, sessionId: string): P
       db.user_preferences,
     ],
     async () => {
-      // Find all exercises whose progression history was written by this session
+      // Find all exercises + gym scopes whose progression history was written by this session
       const sessionHistoryRows = await db.exercise_progression_history
         .where('session_id')
         .equals(sessionId)
         .and((h) => h.user_id === userId)
         .toArray();
-      const affectedExerciseIds = Array.from(new Set(sessionHistoryRows.map((h) => h.exercise_id)));
+      const affectedPairs = Array.from(
+        new Map(sessionHistoryRows.map((h) => [`${h.gym_id}::${h.exercise_id}`, { gymId: h.gym_id, exerciseId: h.exercise_id }])).values()
+      );
 
       // Check whether this was the latest completed session for its template
       let wasLatestForTemplate = false;
@@ -1504,18 +1858,18 @@ export async function deleteWorkoutSession(userId: string, sessionId: string): P
       await db.personal_records.where('session_id').equals(sessionId).and((r) => r.user_id === userId).delete();
       await db.workout_sessions.delete(sessionId);
 
-      // Recompute progression_settings for affected exercises from remaining history
-      for (const exerciseId of affectedExerciseIds) {
+      // Recompute progression_settings for affected (gym, exercise) pairs from remaining history
+      for (const { gymId, exerciseId } of affectedPairs) {
         const prog = await db.progression_settings
-          .where('[user_id+exercise_id]')
-          .equals([userId, exerciseId])
+          .where('[user_id+gym_id+exercise_id]')
+          .equals([userId, gymId, exerciseId])
           .first();
         if (!prog) continue;
 
         const remainingHistory = (
           await db.exercise_progression_history
-            .where('[user_id+exercise_id]')
-            .equals([userId, exerciseId])
+            .where('[user_id+gym_id+exercise_id]')
+            .equals([userId, gymId, exerciseId])
             .toArray()
         ).sort((a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime());
 
@@ -1623,6 +1977,7 @@ export async function completeWorkoutSession(
   const historyRows: ExerciseProgressionHistory[] = [];
   const progUpdates: ProgressionSettings[] = [];
   const prCheckItems: Array<{
+    gym_id: string;
     exercise_id: string;
     exercise_name_snapshot: string;
     sets: CompletedSet[];
@@ -1650,6 +2005,7 @@ export async function completeWorkoutSession(
     const currMaxW = completedWorking.length > 0 ? Math.max(...completedWorking.map((s) => s.weight_kg)) : 0;
 
     if (ce.status !== 'skipped' && completedWorking.length > 0) {
+      const gymKey = resolveProgressionGymKey(ce.equipment_type_snapshot, session.gym_id);
       totalActiveExercisesCount += 1;
       exerciseComparisons.push({
         exercise_id: ce.exercise_id,
@@ -1661,6 +2017,7 @@ export async function completeWorkoutSession(
       });
 
       prCheckItems.push({
+        gym_id: gymKey,
         exercise_id: ce.exercise_id,
         exercise_name_snapshot: ce.exercise_name_snapshot,
         sets,
@@ -1673,7 +2030,7 @@ export async function completeWorkoutSession(
       continue;
     }
 
-    const settings = await getOrCreateProgressionSettings(userId, ce.exercise_id);
+    const settings = await getOrCreateProgressionSettings(userId, ce.exercise_id, session.gym_id);
     const actualRecords: ActualSetRecord[] = workingSets.map((s) => ({
       setNumber: s.set_number,
       weightKg: s.weight_kg,
@@ -1720,6 +2077,7 @@ export async function completeWorkoutSession(
     historyRows.push({
       id: createId(),
       user_id: userId,
+      gym_id: settings.gym_id,
       exercise_id: ce.exercise_id,
       session_id: sessionId,
       completed_exercise_id: ce.id,
@@ -1757,6 +2115,7 @@ export async function completeWorkoutSession(
   const newPrRows: PersonalRecord[] = prCandidates.map((c) => ({
     id: createId(),
     user_id: userId,
+    gym_id: c.gym_id,
     exercise_id: c.exercise_id,
     session_id: sessionId,
     completed_set_id: c.completed_set_id,
@@ -1858,7 +2217,7 @@ export async function exportUserBackup(user: User): Promise<BackupPayload> {
   const customExercises = bundle.exercises.filter((e) => e.is_custom && e.user_id === user.id);
 
   return {
-    schema_version: 1,
+    schema_version: 2,
     exported_at: nowIso(),
     app: 'SMART GYM',
     user: {
@@ -1867,6 +2226,7 @@ export async function exportUserBackup(user: User): Promise<BackupPayload> {
       display_name: user.display_name,
     },
     preferences: bundle.preferences,
+    gyms: bundle.gyms,
     workout_templates: bundle.templates,
     workout_days: bundle.days,
     custom_exercises: customExercises,
@@ -1886,7 +2246,7 @@ export async function exportWorkoutHistoryCsv(userId: string): Promise<string> {
   const ceMap = new Map(bundle.completedExercises.map((ce) => [ce.id, ce]));
 
   const rows: string[] = [
-    ['Date', 'Split', 'Block', 'Exercise', 'Muscle Group', 'Set #', 'Weight (kg)', 'Reps', 'Completed', 'Skipped', 'Warmup', 'Volume (kg)'].join(','),
+    ['Date', 'Gym', 'Split', 'Block', 'Exercise', 'Swapped From', 'Muscle Group', 'Equipment', 'Set #', 'Weight (kg)', 'Reps', 'Completed', 'Skipped', 'Warmup', 'Volume (kg)'].join(','),
   ];
 
   const escapeCsv = (val: string | number | boolean): string => {
@@ -1905,10 +2265,13 @@ export async function exportWorkoutHistoryCsv(userId: string): Promise<string> {
     rows.push(
       [
         sess.completed_at ?? sess.started_at,
+        sess.gym_name_snapshot || 'Main Gym',
         sess.template_name_snapshot,
         sess.workout_day_name_snapshot,
         ce.exercise_name_snapshot,
+        ce.replaced_exercise_name_snapshot ?? '',
         ce.primary_muscle_group_snapshot,
+        ce.equipment_type_snapshot,
         s.set_number,
         s.weight_kg,
         s.reps,
@@ -1935,6 +2298,9 @@ export async function exportUserSpreadsheet(user: User): Promise<{
   const wb = XLSX.utils.book_new();
   const unit = bundle.preferences.weight_unit;
   const exMap = new Map(bundle.exercises.map((e) => [e.id, e]));
+  const gymMap = new Map(bundle.gyms.map((g) => [g.id, g.name]));
+  const gymLabel = (gymId: string | null | undefined) =>
+    !gymId || gymId === SHARED_GYM_ID ? 'Shared (All Gyms)' : gymMap.get(gymId) ?? 'Main Gym';
   const sessionMap = new Map(bundle.sessions.map((s) => [s.id, s]));
   const ceMap = new Map(bundle.completedExercises.map((ce) => [ce.id, ce]));
 
@@ -1964,6 +2330,7 @@ export async function exportUserSpreadsheet(user: User): Promise<{
     { Field: 'Default Weight Increment (kg)', Value: bundle.preferences.default_weight_increment_kg },
     { Field: 'Default Rest Timer (sec)', Value: bundle.preferences.default_rest_seconds },
     { Field: 'Total Workout Splits', Value: bundle.templates.length },
+    { Field: 'Total Gyms', Value: bundle.gyms.length },
     { Field: 'Total Completed Workouts', Value: completedWorkouts.length },
     { Field: 'Total Logged Rest Days', Value: completedRests.length },
     { Field: 'Total Completed Sets', Value: completedWorkouts.reduce((acc, s) => acc + s.total_sets_completed, 0) },
@@ -1974,6 +2341,17 @@ export async function exportUserSpreadsheet(user: User): Promise<{
     { Field: 'Custom Exercises', Value: bundle.exercises.filter((e) => e.is_custom).length },
   ]);
 
+  // 1b. Gyms
+  appendSheet(
+    'Gyms',
+    bundle.gyms.map((g) => ({
+      Name: g.name,
+      Default: g.is_default ? 'Yes' : 'No',
+      Notes: g.notes,
+      Created_At: g.created_at,
+    }))
+  );
+
   // 2. Workouts
   appendSheet(
     'Workouts',
@@ -1981,6 +2359,7 @@ export async function exportUserSpreadsheet(user: User): Promise<{
       .filter((s) => s.status === 'completed')
       .map((s) => ({
         Date: s.completed_at ?? s.started_at,
+        Gym: s.gym_name_snapshot || gymLabel(s.gym_id),
         Split: s.template_name_snapshot,
         Block: s.workout_day_name_snapshot,
         Type: s.workout_type,
@@ -2013,9 +2392,11 @@ export async function exportUserSpreadsheet(user: User): Promise<{
         const volKg = s.is_completed && !s.is_skipped && !s.is_warmup ? roundWeight(s.weight_kg * s.reps) : 0;
         return {
           Date: sess.completed_at ?? sess.started_at,
+          Gym: sess.gym_name_snapshot || gymLabel(sess.gym_id),
           Split: sess.template_name_snapshot,
           Block: sess.workout_day_name_snapshot,
           Exercise: ce?.exercise_name_snapshot ?? exMap.get(s.exercise_id)?.name ?? s.exercise_id,
+          Swapped_From: ce?.replaced_exercise_name_snapshot ?? '',
           Muscle_Group: ce?.primary_muscle_group_snapshot ?? exMap.get(s.exercise_id)?.primary_muscle_group ?? '',
           Equipment: ce?.equipment_type_snapshot ?? exMap.get(s.exercise_id)?.equipment_type ?? '',
           Set_Number: s.set_number,
@@ -2037,6 +2418,7 @@ export async function exportUserSpreadsheet(user: User): Promise<{
     bundle.progressionSettings.map((p) => {
       const ex = exMap.get(p.exercise_id);
       return {
+        Gym_Scope: gymLabel(p.gym_id),
         Exercise: ex?.name ?? p.exercise_id,
         Muscle_Group: ex?.primary_muscle_group ?? '',
         Auto_Progression: p.enabled ? 'Enabled' : 'Disabled',
@@ -2059,6 +2441,7 @@ export async function exportUserSpreadsheet(user: User): Promise<{
     'Progression History',
     bundle.progressionHistory.map((h) => ({
       Recorded_At: h.recorded_at,
+      Gym_Scope: gymLabel(h.gym_id),
       Exercise: exMap.get(h.exercise_id)?.name ?? h.exercise_id,
       Outcome: h.outcome,
       Cycle_Completed: h.cycle_completed ? 'Yes' : 'No',
@@ -2079,6 +2462,7 @@ export async function exportUserSpreadsheet(user: User): Promise<{
     'Personal Records',
     bundle.personalRecords.map((pr) => ({
       Achieved_At: pr.achieved_at,
+      Gym_Scope: gymLabel(pr.gym_id),
       Exercise: exMap.get(pr.exercise_id)?.name ?? pr.exercise_id,
       Record_Type: pr.record_type,
       Value: roundWeight(pr.value),
@@ -2177,10 +2561,37 @@ export async function restoreUserBackup(userId: string, rawJson: string): Promis
   const rewriteOwner = <T extends { user_id?: string | null }>(rows: T[]): T[] =>
     rows.map((r) => ({ ...r, user_id: userId }));
 
+  // Build equipment lookup for backward-compatible v1 -> v2 restore
+  const allBuiltInAndCustom = [
+    ...(await db.exercises.filter((e) => !e.is_custom).toArray()),
+    ...validated.custom_exercises,
+  ];
+  const eqByExId = new Map<string, string>(
+    allBuiltInAndCustom.map((e: Exercise) => [e.id, e.equipment_type])
+  );
+
+  const ts = nowIso();
+  const backupGyms: Gym[] =
+    validated.gyms && validated.gyms.length > 0
+      ? rewriteOwner(validated.gyms)
+      : [
+          {
+            id: createId(),
+            user_id: userId,
+            name: 'Main Gym',
+            is_default: true,
+            notes: '',
+            created_at: ts,
+            updated_at: ts,
+          },
+        ];
+  const defaultGym = backupGyms.find((g) => g.is_default) ?? backupGyms[0];
+
   await db.transaction(
     'rw',
     [
       db.user_preferences,
+      db.gyms,
       db.workout_templates,
       db.workout_days,
       db.exercises,
@@ -2203,7 +2614,10 @@ export async function restoreUserBackup(userId: string, rawJson: string): Promis
       await db.workout_exercises.where('user_id').equals(userId).delete();
       await db.workout_days.where('user_id').equals(userId).delete();
       await db.workout_templates.where('user_id').equals(userId).delete();
+      await db.gyms.where('user_id').equals(userId).delete();
       await db.exercises.where('user_id').equals(userId).and((e) => e.is_custom).delete();
+
+      await db.gyms.bulkPut(backupGyms);
 
       if (validated.custom_exercises.length > 0) {
         await db.exercises.bulkPut(rewriteOwner(validated.custom_exercises));
@@ -2218,10 +2632,21 @@ export async function restoreUserBackup(userId: string, rawJson: string): Promis
         await db.workout_exercises.bulkPut(rewriteOwner(validated.workout_exercises));
       }
       if (validated.progression_settings.length > 0) {
-        await db.progression_settings.bulkPut(rewriteOwner(validated.progression_settings));
+        await db.progression_settings.bulkPut(
+          rewriteOwner(validated.progression_settings).map((ps: ProgressionSettings) => ({
+            ...ps,
+            gym_id: ps.gym_id ?? resolveProgressionGymKey(eqByExId.get(ps.exercise_id), defaultGym.id),
+          }))
+        );
       }
       if (validated.workout_sessions.length > 0) {
-        await db.workout_sessions.bulkPut(rewriteOwner(validated.workout_sessions));
+        await db.workout_sessions.bulkPut(
+          rewriteOwner(validated.workout_sessions).map((s: WorkoutSession) => ({
+            ...s,
+            gym_id: s.gym_id ?? defaultGym.id,
+            gym_name_snapshot: s.gym_name_snapshot ?? defaultGym.name,
+          }))
+        );
       }
       if (validated.completed_exercises.length > 0) {
         await db.completed_exercises.bulkPut(rewriteOwner(validated.completed_exercises));
@@ -2230,10 +2655,20 @@ export async function restoreUserBackup(userId: string, rawJson: string): Promis
         await db.completed_sets.bulkPut(rewriteOwner(validated.completed_sets));
       }
       if (validated.exercise_progression_history.length > 0) {
-        await db.exercise_progression_history.bulkPut(rewriteOwner(validated.exercise_progression_history));
+        await db.exercise_progression_history.bulkPut(
+          rewriteOwner(validated.exercise_progression_history).map((h: ExerciseProgressionHistory) => ({
+            ...h,
+            gym_id: h.gym_id ?? resolveProgressionGymKey(eqByExId.get(h.exercise_id), defaultGym.id),
+          }))
+        );
       }
       if (validated.personal_records.length > 0) {
-        await db.personal_records.bulkPut(rewriteOwner(validated.personal_records));
+        await db.personal_records.bulkPut(
+          rewriteOwner(validated.personal_records).map((pr: PersonalRecord) => ({
+            ...pr,
+            gym_id: pr.gym_id ?? resolveProgressionGymKey(eqByExId.get(pr.exercise_id), defaultGym.id),
+          }))
+        );
       }
       if (validated.preferences) {
         const existingPref = await db.user_preferences.where('user_id').equals(userId).first();
@@ -2241,7 +2676,8 @@ export async function restoreUserBackup(userId: string, rawJson: string): Promis
           ...validated.preferences,
           id: existingPref?.id ?? createId(),
           user_id: userId,
-          updated_at: nowIso(),
+          active_gym_id: validated.preferences.active_gym_id ?? defaultGym.id,
+          updated_at: ts,
         });
       }
     }
@@ -2270,12 +2706,13 @@ export async function pushBackupToSupabase(user: User): Promise<void> {
 
   // Upsert in FK dependency order
   await supabase.from('user_preferences').upsert({ ...bundle.preferences, user_id: uid }, { onConflict: 'user_id' });
+  if (bundle.gyms.length) await supabase.from('gyms').upsert(stamp(bundle.gyms));
   if (customEx.length) await supabase.from('exercises').upsert(stamp(customEx));
   if (bundle.templates.length) await supabase.from('workout_templates').upsert(stamp(bundle.templates));
   if (bundle.days.length) await supabase.from('workout_days').upsert(stamp(bundle.days));
   if (bundle.workoutExercises.length) await supabase.from('workout_exercises').upsert(stamp(bundle.workoutExercises));
   if (bundle.progressionSettings.length) {
-    await supabase.from('progression_settings').upsert(stamp(bundle.progressionSettings), { onConflict: 'user_id,exercise_id' });
+    await supabase.from('progression_settings').upsert(stamp(bundle.progressionSettings), { onConflict: 'user_id,gym_id,exercise_id' });
   }
   if (bundle.sessions.length) await supabase.from('workout_sessions').upsert(stamp(bundle.sessions));
   if (bundle.completedExercises.length) await supabase.from('completed_exercises').upsert(stamp(bundle.completedExercises));
@@ -2293,6 +2730,7 @@ export async function pullBackupFromSupabase(localUserId: string): Promise<{ ses
   const uid = authData.user.id;
   const [
     prefsRes,
+    gymsRes,
     templatesRes,
     daysRes,
     customExRes,
@@ -2305,6 +2743,7 @@ export async function pullBackupFromSupabase(localUserId: string): Promise<{ ses
     prRes,
   ] = await Promise.all([
     supabase.from('user_preferences').select('*').eq('user_id', uid).maybeSingle(),
+    supabase.from('gyms').select('*').eq('user_id', uid),
     supabase.from('workout_templates').select('*').eq('user_id', uid),
     supabase.from('workout_days').select('*').eq('user_id', uid),
     supabase.from('exercises').select('*').eq('user_id', uid).eq('is_custom', true),
@@ -2318,11 +2757,12 @@ export async function pullBackupFromSupabase(localUserId: string): Promise<{ ses
   ]);
 
   const payload: BackupPayload = {
-    schema_version: 1,
+    schema_version: 2,
     exported_at: nowIso(),
     app: 'SMART GYM',
     user: { id: localUserId, email: authData.user.email ?? '', display_name: '' },
     preferences: prefsRes.data ?? null,
+    gyms: gymsRes.data ?? [],
     workout_templates: templatesRes.data ?? [],
     workout_days: daysRes.data ?? [],
     custom_exercises: customExRes.data ?? [],

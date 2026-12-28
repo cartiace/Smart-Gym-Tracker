@@ -8,8 +8,9 @@ import {
   XCircle,
   Dumbbell,
   Timer,
+  MapPin,
 } from 'lucide-react';
-import { Button, ConfirmDialog, EmptyState, Textarea } from '../components/ui/primitives';
+import { Button, ConfirmDialog, EmptyState, Modal, Textarea, Badge } from '../components/ui/primitives';
 import { ExerciseCard } from '../components/workout/ExerciseCard';
 import { ExercisePickerModal } from '../components/workout/ExercisePickerModal';
 import { ExerciseSettingsModal } from '../components/workout/ExerciseSettingsModal';
@@ -23,21 +24,28 @@ import {
   addSetToActiveExercise,
   cancelActiveSession,
   completeWorkoutSession,
+  makeSwappedExercisePermanent,
   removeExerciseFromActiveSession,
   removeSetFromActiveExercise,
   reorderActiveSessionExercises,
+  revertSwappedExerciseInActiveSession,
+  swapExerciseInActiveSession,
+  switchActiveSessionGym,
   togglePauseActiveSession,
   updateActiveExerciseMeta,
   updateActiveSessionNotes,
   updateActiveSet,
 } from '../db/repository';
+import { resolveProgressionGymKey } from '../lib/gym-scope';
 import { formatDuration } from '../lib/utils';
+import type { CompletedExercise, CompletedSet, Exercise } from '../types/domain';
 
 export const ActiveWorkoutPage: React.FC = () => {
   const currentUser = useAuthStore((s) => s.currentUser);
   const {
     activeSession,
     preferences,
+    gyms,
     progressionSettings,
     activeWorkoutCompletion,
     setCompletionResult,
@@ -50,6 +58,9 @@ export const ActiveWorkoutPage: React.FC = () => {
 
   const [, setTick] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [gymSwitchOpen, setGymSwitchOpen] = useState(false);
+  const [swapTarget, setSwapTarget] = useState<(CompletedExercise & { sets: CompletedSet[] }) | null>(null);
+  const [pendingSwap, setPendingSwap] = useState<{ exercise: Exercise; makePermanent: boolean } | null>(null);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [finishConfirmOpen, setFinishConfirmOpen] = useState(false);
   const [notesDraft, setNotesDraft] = useState(activeSession?.notes ?? '');
@@ -177,6 +188,19 @@ export const ActiveWorkoutPage: React.FC = () => {
                   <span>
                     {completedWorkingSets}/{totalWorkingSets} sets
                   </span>
+                  {gyms.length > 0 && (
+                    <>
+                      <span>•</span>
+                      <button
+                        type="button"
+                        onClick={() => setGymSwitchOpen(true)}
+                        className="inline-flex items-center gap-1 text-[var(--accent)] font-semibold hover:underline cursor-pointer truncate max-w-[110px]"
+                      >
+                        <MapPin className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{activeSession.gym_name_snapshot || 'Main Gym'}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -234,7 +258,10 @@ export const ActiveWorkoutPage: React.FC = () => {
             />
           ) : (
             activeSession.exercises.map((ce, idx) => {
-              const prog = progressionSettings.find((p) => p.exercise_id === ce.exercise_id);
+              const gymKey = resolveProgressionGymKey(ce.equipment_type_snapshot, activeSession.gym_id);
+              const prog = progressionSettings.find(
+                (p) => p.exercise_id === ce.exercise_id && p.gym_id === gymKey
+              );
               return (
                 <ExerciseCard
                   key={ce.id}
@@ -242,6 +269,8 @@ export const ActiveWorkoutPage: React.FC = () => {
                   index={idx}
                   totalExercises={activeSession.exercises.length}
                   progression={prog}
+                  gymName={activeSession.gym_name_snapshot || 'Main Gym'}
+                  showGymScopeBadge={gyms.length > 1}
                   unit={unit}
                   onUpdateSet={async (setId, patch) => {
                     if (!currentUser) return;
@@ -280,6 +309,23 @@ export const ActiveWorkoutPage: React.FC = () => {
                       status: currentlySkipped ? 'pending' : 'skipped',
                     });
                     await refresh();
+                  }}
+                  onSwapExercise={(ex) => setSwapTarget(ex)}
+                  onRevertSwap={async (ceId) => {
+                    if (!currentUser) return;
+                    await revertSwappedExerciseInActiveSession(currentUser.id, ceId);
+                    await refresh();
+                    toast({ title: 'Reverted to default exercise' });
+                  }}
+                  onMakeSwapPermanent={async (ceId) => {
+                    if (!currentUser) return;
+                    await makeSwappedExercisePermanent(currentUser.id, ceId);
+                    await refresh();
+                    toast({
+                      title: 'Split updated permanently',
+                      description: 'This exercise is now the default for this workout block.',
+                      variant: 'success',
+                    });
                   }}
                   onRemoveExercise={async (ceId) => {
                     if (!currentUser) return;
@@ -344,11 +390,113 @@ export const ActiveWorkoutPage: React.FC = () => {
         }}
       />
 
+      <ExercisePickerModal
+        open={Boolean(swapTarget)}
+        onClose={() => setSwapTarget(null)}
+        title={`Swap ${swapTarget?.exercise_name_snapshot ?? 'Exercise'}`}
+        description="Choose a replacement with its own weight and progression history"
+        showSetConfig={false}
+        initialMuscleFilter={swapTarget?.primary_muscle_group_snapshot ?? 'All'}
+        excludeExerciseId={swapTarget?.exercise_id ?? null}
+        showPermanentSwapOption={Boolean(activeSession?.workout_day_id)}
+        permanentSwapLabel={`Update "${activeSession?.workout_day_name_snapshot ?? 'split'}" permanently`}
+        onSelect={async ({ exercise, makePermanent }) => {
+          if (!currentUser || !swapTarget) return;
+          const hasLogged = swapTarget.sets.some((s) => s.is_completed);
+          if (hasLogged) {
+            setPendingSwap({ exercise, makePermanent });
+            return;
+          }
+          await swapExerciseInActiveSession(currentUser.id, swapTarget.id, exercise.id, makePermanent);
+          await refresh();
+          toast({
+            title: makePermanent ? 'Exercise replaced permanently' : 'Exercise swapped for today',
+            description: makePermanent
+              ? `${exercise.name} is now the default in this split.`
+              : `${exercise.name} loaded with its own weight & progression.`,
+            variant: 'success',
+          });
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingSwap && swapTarget)}
+        onClose={() => setPendingSwap(null)}
+        onConfirm={async () => {
+          if (!currentUser || !swapTarget || !pendingSwap) return;
+          await swapExerciseInActiveSession(
+            currentUser.id,
+            swapTarget.id,
+            pendingSwap.exercise.id,
+            pendingSwap.makePermanent
+          );
+          await refresh();
+          toast({
+            title: pendingSwap.makePermanent ? 'Exercise replaced permanently' : 'Exercise swapped for today',
+            description: `${pendingSwap.exercise.name} loaded.`,
+            variant: 'success',
+          });
+          setPendingSwap(null);
+        }}
+        title="Replace logged sets?"
+        message={`${swapTarget?.exercise_name_snapshot ?? 'This exercise'} already has completed sets. Swapping to ${pendingSwap?.exercise.name ?? 'the replacement'} will reset those sets for the new movement.`}
+        confirmLabel="Swap Anyway"
+        destructive
+      />
+
+      <Modal
+        open={gymSwitchOpen && Boolean(activeSession)}
+        onClose={() => setGymSwitchOpen(false)}
+        title="Switch Session Gym"
+        description="Cable & machine targets refresh to the selected gym. Dumbbell & Barbell lifts stay shared across all gyms."
+        maxWidthClass="max-w-sm"
+      >
+        <div className="space-y-2">
+          {gyms.map((g) => {
+            const isCurr = activeSession?.gym_id === g.id;
+            return (
+              <button
+                key={g.id}
+                type="button"
+                onClick={async () => {
+                  if (!currentUser || !activeSession) return;
+                  await switchActiveSessionGym(currentUser.id, activeSession.id, g.id);
+                  await refresh();
+                  setGymSwitchOpen(false);
+                  toast({
+                    title: `Switched to ${g.name}`,
+                    description: 'Machine & cable targets updated; Dumbbell & Barbell remain shared.',
+                    variant: 'success',
+                  });
+                }}
+                className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                  isCurr
+                    ? 'bg-[var(--accent-soft)] border-[rgba(200,241,53,0.4)] text-[var(--text)]'
+                    : 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <MapPin className="h-4 w-4 text-[var(--accent)] shrink-0" />
+                  <span className="font-semibold text-sm truncate">{g.name}</span>
+                </div>
+                {isCurr && <Badge variant="accent">Active</Badge>}
+              </button>
+            );
+          })}
+          {gyms.length <= 1 && (
+            <p className="text-xs text-[var(--text-dim)] pt-2">
+              Add another gym in <strong>Profile → My Gyms</strong> to track separate machine/cable weights.
+            </p>
+          )}
+        </div>
+      </Modal>
+
       <ExerciseSettingsModal
         open={settingsModal.open}
         onClose={() => setSettingsModal((s) => ({ ...s, open: false }))}
         exerciseId={settingsModal.exerciseId}
         exerciseName={settingsModal.name}
+        gymId={activeSession?.gym_id ?? null}
         initialTab={settingsModal.tab}
       />
 

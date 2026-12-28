@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowLeft, Sliders, Trophy, TrendingUp, History as HistoryIcon, Target } from 'lucide-react';
-import { Card, Button, Badge, EmptyState } from '../components/ui/primitives';
+import { Card, Button, Badge, EmptyState, Select } from '../components/ui/primitives';
 import { ExerciseSettingsModal } from '../components/workout/ExerciseSettingsModal';
 import { ExerciseVolumeChart, RepsProgressionChart, WeightProgressionChart } from '../components/analytics/Charts';
 import { useAppStore } from '../store/useAppStore';
 import { computeExerciseSummaries } from '../lib/analytics-engine';
+import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../lib/gym-scope';
 import {
   formatDateTime,
   formatSetsInline,
@@ -17,6 +18,7 @@ export const ExerciseDetailPage: React.FC = () => {
   const {
     selectedExerciseId,
     exercises,
+    gyms,
     preferences,
     progressionSettings,
     progressionHistory,
@@ -32,22 +34,38 @@ export const ExerciseDetailPage: React.FC = () => {
     open: false,
     tab: 'settings',
   });
+  const [selectedGymId, setSelectedGymId] = useState<string>('');
 
   const exercise = exercises.find((e) => e.id === selectedExerciseId) ?? null;
-  const prog = progressionSettings.find((p) => p.exercise_id === selectedExerciseId) ?? null;
+  const isShared = isExerciseSharedAcrossGyms(exercise?.equipment_type);
+  const activeGymId = selectedGymId || preferences?.active_gym_id || gyms[0]?.id || null;
+  const gymKey = resolveProgressionGymKey(exercise?.equipment_type, activeGymId);
+
+  const prog =
+    progressionSettings.find((p) => p.exercise_id === selectedExerciseId && p.gym_id === gymKey) ?? null;
+
+  const scopedSessions = useMemo(
+    () => (isShared || !activeGymId ? sessions : sessions.filter((s) => s.gym_id === activeGymId)),
+    [isShared, activeGymId, sessions]
+  );
+
+  const scopedPrs = useMemo(
+    () => personalRecords.filter((p) => p.exercise_id === selectedExerciseId && p.gym_id === gymKey),
+    [personalRecords, selectedExerciseId, gymKey]
+  );
 
   const summary = useMemo(() => {
     if (!selectedExerciseId) return null;
     const all = computeExerciseSummaries(
-      { sessions, completedExercises, completedSets, personalRecords, exercises },
+      { sessions: scopedSessions, completedExercises, completedSets, personalRecords: scopedPrs, exercises },
       'all'
     );
     return all.find((s) => s.exerciseId === selectedExerciseId) ?? null;
-  }, [selectedExerciseId, sessions, completedExercises, completedSets, personalRecords, exercises]);
+  }, [selectedExerciseId, scopedSessions, completedExercises, completedSets, scopedPrs, exercises]);
 
   const historyTimeline = useMemo(() => {
     if (!selectedExerciseId) return [];
-    const sessMap = new Map(sessions.map((s) => [s.id, s]));
+    const sessMap = new Map(scopedSessions.map((s) => [s.id, s]));
     return completedExercises
       .filter((ce) => ce.exercise_id === selectedExerciseId && ce.status !== 'skipped')
       .map((ce) => {
@@ -61,14 +79,14 @@ export const ExerciseDetailPage: React.FC = () => {
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x))
       .sort((a, b) => new Date(b.session.completed_at ?? 0).getTime() - new Date(a.session.completed_at ?? 0).getTime());
-  }, [selectedExerciseId, completedExercises, completedSets, sessions]);
+  }, [selectedExerciseId, completedExercises, completedSets, scopedSessions]);
 
   const progEvents = useMemo(
     () =>
       progressionHistory
-        .filter((h) => h.exercise_id === selectedExerciseId)
+        .filter((h) => h.exercise_id === selectedExerciseId && h.gym_id === gymKey)
         .sort((a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime()),
-    [progressionHistory, selectedExerciseId]
+    [progressionHistory, selectedExerciseId, gymKey]
   );
 
   if (!exercise) {
@@ -85,7 +103,7 @@ export const ExerciseDetailPage: React.FC = () => {
   const targetW = prog?.current_target_weight_kg ?? prog?.starting_weight_kg;
   const targetR = prog?.current_target_reps ?? prog?.min_reps ?? 8;
   const defaultSets = prog?.default_sets ?? 3;
-  const exPrs = personalRecords.filter((p) => p.exercise_id === exercise.id);
+  const exPrs = scopedPrs;
 
   const bestWeight = exPrs.filter((p) => p.record_type === 'max_weight').sort((a, b) => b.value - a.value)[0];
   const bestReps = exPrs.filter((p) => p.record_type === 'max_reps').sort((a, b) => b.value - a.value)[0];
@@ -108,6 +126,9 @@ export const ExerciseDetailPage: React.FC = () => {
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="font-display text-2xl font-bold text-[var(--text)]">{exercise.name}</h1>
               {exercise.is_custom && <Badge variant="accent">Custom</Badge>}
+              <Badge variant={isShared ? 'muted' : 'info'}>
+                {isShared ? 'Shared across all gyms' : gyms.find((g) => g.id === activeGymId)?.name ?? 'Per gym'}
+              </Badge>
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
               {exercise.primary_muscle_group}
@@ -117,7 +138,20 @@ export const ExerciseDetailPage: React.FC = () => {
             </p>
           </div>
         </div>
-        <div className="flex gap-2 shrink-0">
+        <div className="flex gap-2 flex-wrap shrink-0">
+          {!isShared && gyms.length > 1 && (
+            <div className="w-36">
+              <Select
+                value={activeGymId ?? ''}
+                onChange={(e) => setSelectedGymId(e.target.value)}
+                className="h-9 text-xs py-1.5"
+              >
+                {gyms.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </Select>
+            </div>
+          )}
           <Button variant="secondary" size="sm" onClick={() => setSettingsModal({ open: true, tab: 'override' })}>
             <Target className="h-4 w-4" /> Override Target
           </Button>
@@ -303,6 +337,7 @@ export const ExerciseDetailPage: React.FC = () => {
         onClose={() => setSettingsModal((s) => ({ ...s, open: false }))}
         exerciseId={exercise.id}
         exerciseName={exercise.name}
+        gymId={activeGymId}
         initialTab={settingsModal.tab}
       />
     </div>

@@ -6,12 +6,14 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { overrideExerciseRecommendation, updateProgressionSettings } from '../../db/repository';
 import { displayToKg, kgToDisplay } from '../../lib/utils';
 import { manualOverrideSchema, progressionSettingsSchema } from '../../lib/validation';
+import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../../lib/gym-scope';
 
 interface ExerciseSettingsModalProps {
   open: boolean;
   onClose: () => void;
   exerciseId: string | null;
   exerciseName: string;
+  gymId?: string | null;
   initialTab?: 'settings' | 'override';
 }
 
@@ -20,16 +22,26 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
   onClose,
   exerciseId,
   exerciseName,
+  gymId = null,
   initialTab = 'settings',
 }) => {
   const currentUser = useAuthStore((s) => s.currentUser);
   const prefs = useAppStore((s) => s.preferences);
+  const gyms = useAppStore((s) => s.gyms);
+  const exercises = useAppStore((s) => s.exercises);
   const progressionSettings = useAppStore((s) => s.progressionSettings);
   const refresh = useAppStore((s) => s.refresh);
   const toast = useAppStore((s) => s.toast);
   const unit = prefs?.weight_unit ?? 'kg';
 
-  const existing = progressionSettings.find((p) => p.exercise_id === exerciseId) ?? null;
+  const exerciseObj = exercises.find((e) => e.id === exerciseId) ?? null;
+  const targetGymId = gymId ?? prefs?.active_gym_id ?? gyms[0]?.id ?? null;
+  const gymKey = resolveProgressionGymKey(exerciseObj?.equipment_type, targetGymId);
+  const shared = isExerciseSharedAcrossGyms(exerciseObj?.equipment_type);
+  const scopeLabel = shared ? 'Shared across all gyms' : gyms.find((g) => g.id === targetGymId)?.name ?? 'Active Gym';
+
+  const existing =
+    progressionSettings.find((p) => p.exercise_id === exerciseId && p.gym_id === gymKey) ?? null;
 
   const [tab, setTab] = useState<'settings' | 'override'>(initialTab);
   const [enabled, setEnabled] = useState(true);
@@ -88,14 +100,19 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
       setError(parsed.error.issues[0]?.message || 'Check your inputs.');
       return;
     }
-    await updateProgressionSettings(currentUser.id, exerciseId, {
-      enabled: parsed.data.enabled,
-      min_reps: parsed.data.min_reps,
-      max_reps: parsed.data.max_reps,
-      weight_increment_kg: parsed.data.weight_increment_kg,
-      default_sets: parsed.data.default_sets,
-      starting_weight_kg: parsed.data.starting_weight_kg ?? null,
-    });
+    await updateProgressionSettings(
+      currentUser.id,
+      exerciseId,
+      {
+        enabled: parsed.data.enabled,
+        min_reps: parsed.data.min_reps,
+        max_reps: parsed.data.max_reps,
+        weight_increment_kg: parsed.data.weight_increment_kg,
+        default_sets: parsed.data.default_sets,
+        starting_weight_kg: parsed.data.starting_weight_kg ?? null,
+      },
+      targetGymId
+    );
     await refresh();
     toast({ title: 'Progression settings saved', description: exerciseName, variant: 'success' });
     onClose();
@@ -115,11 +132,16 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
       setError(parsed.error.issues[0]?.message || 'Check override values.');
       return;
     }
-    await overrideExerciseRecommendation(currentUser.id, exerciseId, {
-      weight_kg: parsed.data.weight_kg,
-      reps: parsed.data.reps,
-      reason: parsed.data.reason,
-    });
+    await overrideExerciseRecommendation(
+      currentUser.id,
+      exerciseId,
+      {
+        weight_kg: parsed.data.weight_kg,
+        reps: parsed.data.reps,
+        reason: parsed.data.reason,
+      },
+      targetGymId
+    );
     await refresh();
     toast({
       title: 'Target manually overridden',
@@ -134,7 +156,7 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
       open={open}
       onClose={onClose}
       title={exerciseName}
-      description="Independent progressive overload rules & manual override"
+      description={`Progression rules • ${scopeLabel}`}
     >
       <div className="space-y-4">
         <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
