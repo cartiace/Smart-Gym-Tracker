@@ -1947,6 +1947,505 @@ export async function deleteWorkoutSession(userId: string, sessionId: string): P
   );
 }
 
+// ---------------- EDIT COMPLETED WORKOUT (WITH FULL HISTORY & PR REBUILD) ----------------
+
+export interface EditedSetInput {
+  id?: string;
+  set_number: number;
+  weight_kg: number;
+  reps: number;
+  is_completed: boolean;
+  is_skipped: boolean;
+  is_warmup?: boolean;
+  effort?: CompletedSet['effort'];
+}
+
+export interface EditedExerciseInput {
+  id?: string;
+  exercise_id: string;
+  replaced_exercise_id_snapshot?: string | null;
+  replaced_exercise_name_snapshot?: string | null;
+  prescribed_sets_count: number;
+  status: CompletedExercise['status'];
+  notes: string;
+  sets: EditedSetInput[];
+}
+
+export async function updateCompletedWorkoutSession(
+  userId: string,
+  sessionId: string,
+  payload: {
+    notes: string;
+    exercises: EditedExerciseInput[];
+  }
+): Promise<HydratedWorkoutSession> {
+  const session = await db.workout_sessions.get(sessionId);
+  if (!session || session.user_id !== userId) throw new Error('Workout session not found');
+  if (session.status !== 'completed') throw new Error('Only completed workouts can be edited here');
+  if (session.workout_type !== 'workout') throw new Error('Rest days cannot be edited');
+
+  const ts = nowIso();
+  const prefs = await ensureUserPreferences(userId);
+  const offlineSuggestionsEnabled = prefs.offline_suggestions_enabled !== false;
+
+  await db.transaction(
+    'rw',
+    [
+      db.workout_sessions,
+      db.completed_exercises,
+      db.completed_sets,
+      db.exercise_progression_history,
+      db.personal_records,
+      db.progression_settings,
+      db.workout_templates,
+      db.exercises,
+      db.user_preferences,
+      db.gyms,
+    ],
+    async () => {
+      const oldCes = await db.completed_exercises
+        .where('session_id')
+        .equals(sessionId)
+        .and((r) => r.user_id === userId)
+        .toArray();
+      const oldCeMap = new Map(oldCes.map((ce) => [ce.id, ce]));
+
+      const allAffectedPairs = new Map<string, { gymKey: string; exerciseId: string }>();
+      for (const ce of oldCes) {
+        const gKey = resolveProgressionGymKey(ce.equipment_type_snapshot, session.gym_id);
+        allAffectedPairs.set(`${gKey}::${ce.exercise_id}`, { gymKey: gKey, exerciseId: ce.exercise_id });
+      }
+
+      const newCes: CompletedExercise[] = [];
+      const newSets: CompletedSet[] = [];
+      let totalVolumeKg = 0;
+      let totalSetsCompleted = 0;
+      let totalRepsCompleted = 0;
+      let totalActiveExercisesCount = 0;
+
+      for (let idx = 0; idx < payload.exercises.length; idx++) {
+        const inputEx = payload.exercises[idx];
+        const exDef = await db.exercises.get(inputEx.exercise_id);
+        const existingCe = inputEx.id ? oldCeMap.get(inputEx.id) : undefined;
+        if (!exDef && !existingCe) continue;
+
+        const eqType = exDef?.equipment_type ?? existingCe!.equipment_type_snapshot;
+        const exName = exDef?.name ?? existingCe!.exercise_name_snapshot;
+        const muscle = exDef?.primary_muscle_group ?? existingCe!.primary_muscle_group_snapshot;
+        const gKey = resolveProgressionGymKey(eqType, session.gym_id);
+        allAffectedPairs.set(`${gKey}::${inputEx.exercise_id}`, {
+          gymKey: gKey,
+          exerciseId: inputEx.exercise_id,
+        });
+
+        const ceId = existingCe?.id ?? createId();
+        const normalizedSets = [...inputEx.sets]
+          .sort((a, b) => a.set_number - b.set_number)
+          .map((s, sIdx): CompletedSet => {
+            const isSkipped = Boolean(s.is_skipped);
+            const isCompleted = isSkipped ? false : Boolean(s.is_completed);
+            const weightKg = roundWeight(Math.max(0, s.weight_kg));
+            const reps = Math.max(0, Math.floor(s.reps));
+            return {
+              id: s.id || createId(),
+              user_id: userId,
+              session_id: sessionId,
+              completed_exercise_id: ceId,
+              exercise_id: inputEx.exercise_id,
+              set_number: sIdx + 1,
+              weight_kg: weightKg,
+              reps,
+              is_completed: isCompleted,
+              is_skipped: isSkipped,
+              is_warmup: Boolean(s.is_warmup),
+              effort: s.effort ?? null,
+              completed_at: isCompleted ? (session.completed_at ?? ts) : null,
+              notes: '',
+              created_at: existingCe?.created_at ?? ts,
+              updated_at: ts,
+            };
+          });
+
+        const workingSets = normalizedSets.filter((s) => !s.is_warmup);
+        const completedWorking = workingSets.filter((s) => s.is_completed && !s.is_skipped && s.reps > 0);
+        const exStatus: CompletedExercise['status'] =
+          inputEx.status === 'skipped'
+            ? 'skipped'
+            : completedWorking.length > 0
+            ? 'completed'
+            : 'pending';
+
+        if (exStatus !== 'skipped' && completedWorking.length > 0) {
+          totalActiveExercisesCount += 1;
+          totalVolumeKg += completedWorking.reduce((sum, s) => sum + s.weight_kg * s.reps, 0);
+          totalSetsCompleted += completedWorking.length;
+          totalRepsCompleted += completedWorking.reduce((sum, s) => sum + s.reps, 0);
+        }
+
+        const prescribedCount = Math.max(
+          1,
+          Math.min(
+            inputEx.prescribed_sets_count || workingSets.length || 1,
+            Math.max(1, workingSets.length)
+          )
+        );
+        const sameExerciseAsOld = existingCe && existingCe.exercise_id === inputEx.exercise_id;
+
+        newCes.push({
+          id: ceId,
+          user_id: userId,
+          session_id: sessionId,
+          exercise_id: inputEx.exercise_id,
+          exercise_name_snapshot: exName,
+          primary_muscle_group_snapshot: muscle,
+          equipment_type_snapshot: eqType,
+          replaced_exercise_id_snapshot: inputEx.replaced_exercise_id_snapshot ?? null,
+          replaced_exercise_name_snapshot: inputEx.replaced_exercise_name_snapshot ?? null,
+          order_index: idx,
+          prescribed_sets_count: prescribedCount,
+          target_weight_kg_snapshot: sameExerciseAsOld ? existingCe.target_weight_kg_snapshot : null,
+          target_reps_snapshot: sameExerciseAsOld ? existingCe.target_reps_snapshot : null,
+          previous_summary_snapshot: sameExerciseAsOld ? existingCe.previous_summary_snapshot : null,
+          status: exStatus,
+          notes: (inputEx.notes ?? '').trim(),
+          created_at: existingCe?.created_at ?? ts,
+          updated_at: ts,
+        });
+        newSets.push(...normalizedSets);
+      }
+
+      // Replace session exercises & sets atomically
+      await db.completed_sets.where('session_id').equals(sessionId).and((r) => r.user_id === userId).delete();
+      await db.completed_exercises.where('session_id').equals(sessionId).and((r) => r.user_id === userId).delete();
+      if (newCes.length > 0) await db.completed_exercises.bulkPut(newCes);
+      if (newSets.length > 0) await db.completed_sets.bulkPut(newSets);
+
+      await db.workout_sessions.update(sessionId, {
+        notes: payload.notes.trim(),
+        total_volume_kg: roundWeight(totalVolumeKg),
+        total_sets_completed: totalSetsCompleted,
+        total_reps_completed: totalRepsCompleted,
+        total_exercises: totalActiveExercisesCount,
+        updated_at: ts,
+      });
+
+      // Rebuild progression history, targets & personal records chronologically for every affected (gymKey, exerciseId)
+      const allCompletedSessions = (
+        await db.workout_sessions
+          .where('user_id')
+          .equals(userId)
+          .and((s) => s.status === 'completed' && s.workout_type === 'workout')
+          .toArray()
+      ).sort(
+        (a, b) =>
+          new Date(a.completed_at ?? a.started_at).getTime() -
+          new Date(b.completed_at ?? b.started_at).getTime()
+      );
+      const templatesMap = new Map(
+        (await db.workout_templates.where('user_id').equals(userId).toArray()).map((t) => [t.id, t])
+      );
+
+      for (const { gymKey, exerciseId } of allAffectedPairs.values()) {
+        const isShared = gymKey === SHARED_GYM_ID;
+        const exDef = await db.exercises.get(exerciseId);
+
+        let prog = await db.progression_settings
+          .where('[user_id+gym_id+exercise_id]')
+          .equals([userId, gymKey, exerciseId])
+          .first();
+
+        // Keep manual override events (session_id === null) chronologically
+        const existingHist = await db.exercise_progression_history
+          .where('[user_id+gym_id+exercise_id]')
+          .equals([userId, gymKey, exerciseId])
+          .toArray();
+        const manualEvents = existingHist.filter((h) => h.session_id === null);
+
+        // Clear session-derived progression history & all PRs for this (gymKey, exerciseId)
+        for (const h of existingHist) {
+          if (h.session_id !== null) {
+            await db.exercise_progression_history.delete(h.id);
+          }
+        }
+        await db.personal_records
+          .where('[user_id+gym_id+exercise_id]')
+          .equals([userId, gymKey, exerciseId])
+          .delete();
+
+        // Build chronological timeline of sessions containing this exercise in scope + manual overrides
+        const scopedSessions = allCompletedSessions.filter(
+          (s) => isShared || s.gym_id === gymKey
+        );
+        const scopedSessionMap = new Map(scopedSessions.map((s) => [s.id, s]));
+
+        const matchingCes = (
+          await db.completed_exercises
+            .where('exercise_id')
+            .equals(exerciseId)
+            .and((ce) => ce.user_id === userId && ce.status !== 'skipped' && scopedSessionMap.has(ce.session_id))
+            .toArray()
+        ).sort((a, b) => {
+          const sa = scopedSessionMap.get(a.session_id)!;
+          const sb = scopedSessionMap.get(b.session_id)!;
+          return (
+            new Date(sa.completed_at ?? sa.started_at).getTime() -
+            new Date(sb.completed_at ?? sb.started_at).getTime()
+          );
+        });
+
+        type TimelineItem =
+          | { kind: 'manual'; at: number; event: ExerciseProgressionHistory }
+          | { kind: 'session'; at: number; ce: CompletedExercise; s: WorkoutSession };
+
+        const timeline: TimelineItem[] = [
+          ...manualEvents.map((ev) => ({
+            kind: 'manual' as const,
+            at: new Date(ev.recorded_at).getTime(),
+            event: ev,
+          })),
+          ...matchingCes.map((ce) => {
+            const s = scopedSessionMap.get(ce.session_id)!;
+            return {
+              kind: 'session' as const,
+              at: new Date(s.completed_at ?? s.started_at).getTime(),
+              ce,
+              s,
+            };
+          }),
+        ].sort((a, b) => a.at - b.at);
+
+        // Ensure progression_settings record exists if we have any timeline events
+        if (!prog && timeline.length > 0) {
+          prog = {
+            id: createId(),
+            user_id: userId,
+            gym_id: gymKey,
+            exercise_id: exerciseId,
+            enabled: true,
+            method: 'all_sets_together',
+            min_reps: prefs.default_min_reps,
+            max_reps: prefs.default_max_reps,
+            weight_increment_kg: prefs.default_weight_increment_kg,
+            default_sets: 3,
+            starting_weight_kg: null,
+            current_target_weight_kg: null,
+            current_target_reps: prefs.default_min_reps,
+            manual_override: false,
+            manual_override_reason: null,
+            last_recommendation_reason: null,
+            last_calculated_at: null,
+            updated_at: ts,
+          };
+          await db.progression_settings.put(prog);
+        }
+
+        const minReps = prog?.min_reps ?? prefs.default_min_reps;
+        const maxReps = prog?.max_reps ?? prefs.default_max_reps;
+        const weightInc = prog?.weight_increment_kg ?? prefs.default_weight_increment_kg;
+
+        let runningTargetWeight: number | null = null;
+        let runningTargetReps: number = minReps;
+        let firstStartingWeight: number | null = null;
+        let manualOverride = false;
+        let manualOverrideReason: string | null = null;
+        let lastReason: string | null = null;
+        let lastCalculatedAt: string | null = null;
+
+        const rebuiltHistory: ExerciseProgressionHistory[] = [];
+        const accumulatedPrs: PersonalRecord[] = [];
+        let lastPrevSnapshot: PreviousPerformanceSnapshot | null = null;
+
+        for (const item of timeline) {
+          if (item.kind === 'manual') {
+            runningTargetWeight = item.event.next_recommended_weight_kg;
+            runningTargetReps = item.event.next_recommended_reps;
+            if (firstStartingWeight === null) firstStartingWeight = item.event.next_recommended_weight_kg;
+            manualOverride = true;
+            manualOverrideReason = item.event.reason;
+            lastReason = item.event.reason;
+            lastCalculatedAt = item.event.recorded_at;
+            continue;
+          }
+
+          const { ce, s } = item;
+          const ceSets = (
+            await db.completed_sets.where('completed_exercise_id').equals(ce.id).toArray()
+          ).sort((a, b) => a.set_number - b.set_number);
+          const workingSets = ceSets.filter((st) => !st.is_warmup);
+          const completedWorking = workingSets.filter((st) => st.is_completed && !st.is_skipped && st.reps > 0);
+          const skippedWorking = workingSets.filter((st) => st.is_skipped);
+
+          // Refresh previous_summary_snapshot on this session's completed_exercise so later sessions stay exact
+          await db.completed_exercises.update(ce.id, {
+            previous_summary_snapshot: lastPrevSnapshot,
+            updated_at: ts,
+          });
+
+          if (completedWorking.length > 0) {
+            const prCandidates = detectNewPersonalRecords(accumulatedPrs, [
+              {
+                gym_id: gymKey,
+                exercise_id: exerciseId,
+                exercise_name_snapshot: exDef?.name ?? ce.exercise_name_snapshot,
+                sets: ceSets,
+              },
+            ]);
+            const recordedAt = s.completed_at ?? s.started_at;
+            for (const c of prCandidates) {
+              accumulatedPrs.push({
+                id: createId(),
+                user_id: userId,
+                gym_id: gymKey,
+                exercise_id: exerciseId,
+                session_id: s.id,
+                completed_set_id: c.completed_set_id,
+                record_type: c.record_type,
+                value: c.value,
+                weight_kg: c.weight_kg,
+                reps: c.reps,
+                achieved_at: recordedAt,
+              });
+            }
+
+            lastPrevSnapshot = {
+              session_id: s.id,
+              recorded_at: recordedAt,
+              sets: workingSets.map((st) => ({
+                set_number: st.set_number,
+                weight_kg: st.weight_kg,
+                reps: st.reps,
+                is_completed: st.is_completed,
+                is_skipped: st.is_skipped,
+              })),
+            };
+          }
+
+          if (!offlineSuggestionsEnabled || (completedWorking.length === 0 && skippedWorking.length === 0)) {
+            continue;
+          }
+
+          const tpl = s.template_id ? templatesMap.get(s.template_id) ?? null : null;
+          const effectiveGoal = resolveEffectiveTrainingGoal({
+            progression: prog,
+            template: tpl,
+            preferences: prefs,
+          });
+          const actualRecords: ActualSetRecord[] = workingSets.map((st) => ({
+            setNumber: st.set_number,
+            weightKg: st.weight_kg,
+            reps: st.reps,
+            isCompleted: st.is_completed,
+            isSkipped: st.is_skipped,
+            isWarmup: st.is_warmup,
+            effort: st.effort ?? null,
+          }));
+
+          const evalResult = evaluateExerciseProgression({
+            enabled: prog?.enabled ?? true,
+            trainingGoal: effectiveGoal,
+            minReps,
+            maxReps,
+            weightIncrementKg: weightInc,
+            prescribedSetsCount: ce.prescribed_sets_count,
+            currentTargetWeightKg: runningTargetWeight,
+            currentTargetReps: runningTargetReps,
+            sets: actualRecords,
+            unit: prefs.weight_unit,
+          });
+
+          if (firstStartingWeight === null) firstStartingWeight = evalResult.previousTargetWeightKg;
+          const recordedAt = s.completed_at ?? s.started_at;
+          const exVol = roundWeight(completedWorking.reduce((sum, st) => sum + st.weight_kg * st.reps, 0));
+          const currMaxW = completedWorking.length > 0 ? Math.max(...completedWorking.map((st) => st.weight_kg)) : 0;
+
+          rebuiltHistory.push({
+            id: createId(),
+            user_id: userId,
+            gym_id: gymKey,
+            exercise_id: exerciseId,
+            session_id: s.id,
+            completed_exercise_id: ce.id,
+            recorded_at: recordedAt,
+            prescribed_sets: ce.prescribed_sets_count,
+            actual_sets_data: actualRecords,
+            previous_target_weight_kg: evalResult.previousTargetWeightKg,
+            previous_target_reps: evalResult.previousTargetReps,
+            next_recommended_weight_kg: evalResult.nextWeightKg,
+            next_recommended_reps: evalResult.nextReps,
+            outcome: evalResult.outcome,
+            cycle_completed: evalResult.cycleCompleted,
+            reason: evalResult.reason,
+            total_volume_kg: exVol,
+            best_set_weight_kg: roundWeight(currMaxW),
+            best_set_reps: completedWorking.length > 0 ? Math.max(...completedWorking.map((st) => st.reps)) : 0,
+          });
+
+          runningTargetWeight = evalResult.nextWeightKg;
+          runningTargetReps = evalResult.nextReps;
+          manualOverride = false;
+          manualOverrideReason = null;
+          lastReason = evalResult.reason;
+          lastCalculatedAt = recordedAt;
+        }
+
+        if (rebuiltHistory.length > 0) await db.exercise_progression_history.bulkPut(rebuiltHistory);
+        if (accumulatedPrs.length > 0) await db.personal_records.bulkPut(accumulatedPrs);
+
+        if (prog && (offlineSuggestionsEnabled || timeline.length === 0)) {
+          if (timeline.length === 0) {
+            await db.progression_settings.update(prog.id, {
+              starting_weight_kg: null,
+              current_target_weight_kg: null,
+              current_target_reps: minReps,
+              manual_override: false,
+              manual_override_reason: null,
+              last_recommendation_reason: null,
+              last_calculated_at: null,
+              updated_at: ts,
+            });
+          } else {
+            await db.progression_settings.update(prog.id, {
+              starting_weight_kg: firstStartingWeight,
+              current_target_weight_kg: runningTargetWeight,
+              current_target_reps: runningTargetReps,
+              manual_override: manualOverride,
+              manual_override_reason: manualOverrideReason,
+              last_recommendation_reason: lastReason,
+              last_calculated_at: lastCalculatedAt,
+              updated_at: ts,
+            });
+          }
+        }
+
+        // Also update previous_summary_snapshot on any currently active/paused session so live Prev stays fresh
+        const activeSessions = await db.workout_sessions
+          .where('user_id')
+          .equals(userId)
+          .and((s) => (s.status === 'active' || s.status === 'paused') && (isShared || s.gym_id === gymKey))
+          .toArray();
+        for (const activeSess of activeSessions) {
+          const activeCes = await db.completed_exercises
+            .where('session_id')
+            .equals(activeSess.id)
+            .and((ce) => ce.exercise_id === exerciseId)
+            .toArray();
+          for (const ace of activeCes) {
+            await db.completed_exercises.update(ace.id, {
+              previous_summary_snapshot: lastPrevSnapshot,
+              updated_at: ts,
+            });
+          }
+        }
+      }
+    }
+  );
+
+  const updatedSession = (await db.workout_sessions.get(sessionId))!;
+  const finalCes = await db.completed_exercises.where('session_id').equals(sessionId).toArray();
+  const finalSets = await db.completed_sets.where('session_id').equals(sessionId).toArray();
+  return hydrateSession(updatedSession, finalCes, finalSets);
+}
+
 // ---------------- COMPLETE WORKOUT (ATOMIC TRANSACTION) ----------------
 
 export async function applyAiSuggestionToActiveExercise(

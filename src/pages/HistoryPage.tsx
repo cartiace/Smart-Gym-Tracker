@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Clock, Calendar, ArrowLeftRight, Moon, Dumbbell, History as HistoryIcon, Trash2, MapPin } from 'lucide-react';
+import { Search, Clock, Calendar, ArrowLeftRight, Moon, Dumbbell, History as HistoryIcon, Trash2, MapPin, Edit3 } from 'lucide-react';
 import { Card, Input, Select, Badge, Modal, Button, EmptyState, ConfirmDialog } from '../components/ui/primitives';
+import { EditWorkoutModal } from '../components/workout/EditWorkoutModal';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
 import { deleteWorkoutSession, hydrateSession } from '../db/repository';
-import type { WorkoutSession } from '../types/domain';
+import type { HydratedWorkoutSession, WorkoutSession } from '../types/domain';
 import {
   formatDateTime,
   formatDurationHuman,
@@ -34,6 +35,7 @@ export const HistoryPage: React.FC = () => {
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [compareOpen, setCompareOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<WorkoutSession | null>(null);
+  const [editTarget, setEditTarget] = useState<HydratedWorkoutSession | null>(null);
 
   const completedSessions = useMemo(
     () =>
@@ -232,17 +234,28 @@ export const HistoryPage: React.FC = () => {
                     )}
                     <div className="flex items-center gap-1.5">
                       {s.workout_type === 'workout' && (
-                        <button
-                          type="button"
-                          onClick={() => toggleCompare(s.id)}
-                          className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
-                            isSelectedForCompare
-                              ? 'bg-[var(--accent)] text-[var(--accent-text)] border-transparent'
-                              : 'bg-[var(--surface-2)] text-[var(--text-muted)] border-[var(--border)] hover:text-[var(--text)]'
-                          }`}
-                        >
-                          {isSelectedForCompare ? 'Selected' : 'Compare'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => toggleCompare(s.id)}
+                            className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
+                              isSelectedForCompare
+                                ? 'bg-[var(--accent)] text-[var(--accent-text)] border-transparent'
+                                : 'bg-[var(--surface-2)] text-[var(--text-muted)] border-[var(--border)] hover:text-[var(--text)]'
+                            }`}
+                          >
+                            {isSelectedForCompare ? 'Selected' : 'Compare'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditTarget(hydrateSession(s, completedExercises, completedSets))}
+                            aria-label={`Edit ${s.workout_day_name_snapshot} workout`}
+                            title="Edit workout"
+                            className="h-7 w-7 rounded-lg flex items-center justify-center bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--accent)] hover:border-[rgba(200,241,53,0.4)] hover:bg-[var(--accent-soft)] transition-colors cursor-pointer"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -330,7 +343,18 @@ export const HistoryPage: React.FC = () => {
               ))}
             </div>
 
-            <div className="pt-2 border-t border-[var(--border)] flex justify-end">
+            <div className="pt-2 border-t border-[var(--border)] flex justify-between gap-2">
+              {activeDetailSession.workout_type === 'workout' ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setEditTarget(activeDetailSession)}
+                >
+                  <Edit3 className="h-4 w-4" /> Edit Workout
+                </Button>
+              ) : (
+                <div />
+              )}
               <Button
                 variant="danger"
                 size="sm"
@@ -342,6 +366,13 @@ export const HistoryPage: React.FC = () => {
           </div>
         )}
       </Modal>
+
+      <EditWorkoutModal
+        session={editTarget}
+        unit={unit}
+        onClose={() => setEditTarget(null)}
+        onSaved={() => setEditTarget(null)}
+      />
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

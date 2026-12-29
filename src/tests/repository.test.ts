@@ -26,6 +26,7 @@ import {
   swapExerciseInActiveSession,
   switchActiveSessionGym,
   updateActiveSet,
+  updateCompletedWorkoutSession,
   updateUserPreferences,
 } from '../db/repository';
 import { SHARED_GYM_ID } from '../lib/gym-scope';
@@ -440,5 +441,115 @@ describe('Full IndexedDB Relational Persistence & Integration', () => {
     expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press')?.current_target_weight_kg).toBe(40);
     expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press')?.current_target_reps).toBe(8);
     expect(bundle.templates[0].cycle_cursor_day_id).toBe(day2.id);
+  });
+
+  it('edits completed workout weights, reps, exercises & substitutions and rebuilds progression and PRs', async () => {
+    const user = await createLocalAccount({
+      displayName: 'Edit History Tester',
+      email: 'edit@smartgym.test',
+      password: 'securepassword123',
+    });
+
+    const split = await createWorkoutTemplate(user.id, { name: 'Upper', setActive: true });
+    const day = await addWorkoutDay(user.id, split.id, { name: 'Push/Pull', day_type: 'workout' });
+    await addExerciseToWorkoutDay(user.id, {
+      templateId: split.id,
+      workoutDayId: day.id,
+      exerciseId: 'ex-barbell-bench-press',
+      targetSets: 3,
+      startingWeightKg: 40,
+    });
+    await addExerciseToWorkoutDay(user.id, {
+      templateId: split.id,
+      workoutDayId: day.id,
+      exerciseId: 'ex-hammer-curl',
+      targetSets: 3,
+      startingWeightKg: 12.5,
+    });
+
+    // Session 1: Bench 40 kg x 10/10/10 (next 40x11), Hammer Curl 12.5 kg x 8/8/8 (next 12.5x9)
+    const s1 = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: day.id });
+    for (const s of s1.exercises[0].sets) {
+      await updateActiveSet(user.id, s.id, { weight_kg: 40, reps: 10, is_completed: true });
+    }
+    for (const s of s1.exercises[1].sets) {
+      await updateActiveSet(user.id, s.id, { weight_kg: 12.5, reps: 8, is_completed: true });
+    }
+    await completeWorkoutSession(user.id, s1.id);
+
+    // Edit Session 1:
+    // - Bench actually hit 40 kg x 12/12/12 (should rebuild target to 42.5 kg x 8!)
+    // - Hammer Curl was actually Cable Hammer Curl (substituted from Dumbbell Hammer Curl) at 25 kg x 10/10/10
+    const updated = await updateCompletedWorkoutSession(user.id, s1.id, {
+      notes: 'Corrected after gym',
+      exercises: [
+        {
+          id: s1.exercises[0].id,
+          exercise_id: 'ex-barbell-bench-press',
+          replaced_exercise_id_snapshot: null,
+          replaced_exercise_name_snapshot: null,
+          prescribed_sets_count: 3,
+          status: 'completed',
+          notes: 'Felt strong',
+          sets: s1.exercises[0].sets.map((s) => ({
+            id: s.id,
+            set_number: s.set_number,
+            weight_kg: 40,
+            reps: 12,
+            is_completed: true,
+            is_skipped: false,
+          })),
+        },
+        {
+          id: s1.exercises[1].id,
+          exercise_id: 'ex-cable-hammer-curl',
+          replaced_exercise_id_snapshot: 'ex-hammer-curl',
+          replaced_exercise_name_snapshot: 'Dumbbell Hammer Curl',
+          prescribed_sets_count: 3,
+          status: 'completed',
+          notes: 'Rope attachment',
+          sets: s1.exercises[1].sets.map((s) => ({
+            set_number: s.set_number,
+            weight_kg: 25,
+            reps: 10,
+            is_completed: true,
+            is_skipped: false,
+          })),
+        },
+      ],
+    });
+
+    expect(updated.notes).toBe('Corrected after gym');
+    expect(updated.total_volume_kg).toBe(40 * 36 + 25 * 30);
+    expect(updated.total_sets_completed).toBe(6);
+    expect(updated.exercises[1].exercise_name_snapshot).toBe('Cable Hammer Curl');
+    expect(updated.exercises[1].replaced_exercise_name_snapshot).toBe('Dumbbell Hammer Curl');
+
+    const bundle = await loadUserBundle(user.id);
+    // Bench target rebuilt to 42.5 kg x 8!
+    const benchProg = bundle.progressionSettings.find(
+      (p) => p.exercise_id === 'ex-barbell-bench-press' && p.gym_id === SHARED_GYM_ID
+    );
+    expect(benchProg?.current_target_weight_kg).toBe(42.5);
+    expect(benchProg?.current_target_reps).toBe(8);
+
+    // Dumbbell Hammer Curl rolled back cleanly (no sessions left!)
+    const dbCurlProg = bundle.progressionSettings.find(
+      (p) => p.exercise_id === 'ex-hammer-curl' && p.gym_id === SHARED_GYM_ID
+    );
+    expect(dbCurlProg?.current_target_weight_kg).toBeNull();
+    expect(bundle.personalRecords.filter((pr) => pr.exercise_id === 'ex-hammer-curl').length).toBe(0);
+
+    // Cable Hammer Curl progression & PRs rebuilt accurately under the gym!
+    const cableCurlProg = bundle.progressionSettings.find(
+      (p) => p.exercise_id === 'ex-cable-hammer-curl'
+    );
+    expect(cableCurlProg?.current_target_weight_kg).toBe(25);
+    expect(cableCurlProg?.current_target_reps).toBe(11);
+    expect(
+      bundle.personalRecords.find(
+        (pr) => pr.exercise_id === 'ex-cable-hammer-curl' && pr.record_type === 'max_weight'
+      )?.value
+    ).toBe(25);
   });
 });
