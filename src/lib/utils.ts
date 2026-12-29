@@ -129,15 +129,84 @@ export function formatSetsInline(
   unit: WeightUnit
 ): string {
   if (sets.length === 0) return 'No sets logged';
-  const weights = new Set(sets.map((s) => formatWeightNumber(s.weight_kg, unit)));
+  const validSets = sets.filter((s) => !s.is_skipped && s.is_completed !== false);
+  if (validSets.length === 0) {
+    return sets.map(() => '—').join(' / ');
+  }
+  const weights = new Set(validSets.map((s) => formatWeightNumber(s.weight_kg, unit)));
   if (weights.size === 1) {
-    const w = formatWeight(sets[0].weight_kg, unit);
-    const repsStr = sets.map((s) => (s.is_skipped ? '—' : String(s.reps))).join(' / ');
+    const w = formatWeight(validSets[0].weight_kg, unit);
+    const repsStr = sets
+      .map((s) => (s.is_skipped || s.is_completed === false ? '—' : String(s.reps)))
+      .join(' / ');
     return `${w} — ${repsStr}`;
   }
   return sets
-    .map((s) => (s.is_skipped ? 'Skip' : `${formatWeightNumber(s.weight_kg, unit)}×${s.reps}`))
+    .map((s) => {
+      if (s.is_skipped) return 'Skip';
+      if (s.is_completed === false) return '—';
+      return `${formatWeightNumber(s.weight_kg, unit)}×${s.reps}`;
+    })
     .join(', ');
+}
+
+export interface PreviousSetsSummary {
+  totalSets: number;
+  completedSets: number;
+  totalReps: number;
+  totalVolumeKg: number;
+  setsLabel: string;
+}
+
+export function summarizePreviousSets(
+  sets: Array<{ weight_kg: number; reps: number; is_completed?: boolean; is_skipped?: boolean }>
+): PreviousSetsSummary {
+  const completed = sets.filter((s) => !s.is_skipped && s.is_completed !== false);
+  const totalSets = sets.length;
+  const completedSets = completed.length;
+  const totalReps = completed.reduce((sum, s) => sum + s.reps, 0);
+  const totalVolumeKg = roundWeight(completed.reduce((sum, s) => sum + s.weight_kg * s.reps, 0));
+  const setsLabel =
+    completedSets === totalSets
+      ? `${completedSets} set${completedSets === 1 ? '' : 's'}`
+      : `${completedSets}/${totalSets} sets`;
+
+  return { totalSets, completedSets, totalReps, totalVolumeKg, setsLabel };
+}
+
+export interface SetDeltaComparison {
+  kind: 'up' | 'match' | 'down';
+  label: string;
+}
+
+export function compareSetWithPrevious(
+  current: { weight_kg: number; reps: number },
+  previous: { weight_kg: number; reps: number },
+  unit: WeightUnit
+): SetDeltaComparison {
+  const weightDiffKg = roundWeight(current.weight_kg - previous.weight_kg);
+  const displayWeightDiff =
+    Math.round((kgToDisplay(current.weight_kg, unit) - kgToDisplay(previous.weight_kg, unit)) * 10) / 10;
+  const repDiff = current.reps - previous.reps;
+
+  if (Math.abs(weightDiffKg) >= 0.05 && Math.abs(displayWeightDiff) >= 0.1) {
+    const absW = Math.abs(displayWeightDiff);
+    const formattedAbsW = `${Number.isInteger(absW) ? absW : absW.toFixed(1).replace(/\.0$/, '')} ${unit}`;
+    if (displayWeightDiff > 0) {
+      if (repDiff > 0) return { kind: 'up', label: `+${formattedAbsW}, +${repDiff}r` };
+      if (repDiff < 0) return { kind: 'up', label: `+${formattedAbsW} (${repDiff}r)` };
+      return { kind: 'up', label: `+${formattedAbsW}` };
+    }
+    return { kind: 'down', label: `-${formattedAbsW}` };
+  }
+
+  if (repDiff > 0) {
+    return { kind: 'up', label: `+${repDiff} rep${repDiff === 1 ? '' : 's'}` };
+  }
+  if (repDiff < 0) {
+    return { kind: 'down', label: `${repDiff} rep${repDiff === -1 ? '' : 's'}` };
+  }
+  return { kind: 'match', label: 'Matched' };
 }
 
 export function formatTargetPattern(weightKg: number, reps: number, setCount: number, unit: WeightUnit): string {

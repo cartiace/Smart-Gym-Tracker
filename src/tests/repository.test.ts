@@ -26,6 +26,7 @@ import {
   swapExerciseInActiveSession,
   switchActiveSessionGym,
   updateActiveSet,
+  updateUserPreferences,
 } from '../db/repository';
 import { SHARED_GYM_ID } from '../lib/gym-scope';
 
@@ -398,5 +399,46 @@ describe('Full IndexedDB Relational Persistence & Integration', () => {
     bundle = await loadUserBundle(user.id);
     expect(bundle.gyms.length).toBeGreaterThanOrEqual(1);
     expect(bundle.sessions.filter((s) => s.status === 'completed').length).toBe(1);
+  });
+
+  it('respects offline_suggestions_enabled=false while still saving history, PRs, and cycle position', async () => {
+    const user = await createLocalAccount({
+      displayName: 'Manual Mode User',
+      email: 'manual@smartgym.test',
+      password: 'securepassword123',
+    });
+
+    await updateUserPreferences(user.id, {
+      offline_suggestions_enabled: false,
+      ai_coach_enabled: false,
+    });
+
+    const split = await createWorkoutTemplate(user.id, { name: 'Custom Split', setActive: true });
+    const day1 = await addWorkoutDay(user.id, split.id, { name: 'Day A', day_type: 'workout' });
+    const day2 = await addWorkoutDay(user.id, split.id, { name: 'Day B', day_type: 'workout' });
+    await addExerciseToWorkoutDay(user.id, {
+      templateId: split.id,
+      workoutDayId: day1.id,
+      exerciseId: 'ex-barbell-bench-press',
+      targetSets: 3,
+      startingWeightKg: 40,
+    });
+
+    const s1 = await startWorkoutSession(user.id, { templateId: split.id, workoutDayId: day1.id });
+    for (const s of s1.exercises[0].sets) {
+      await updateActiveSet(user.id, s.id, { weight_kg: 40, reps: 12, is_completed: true });
+    }
+    const res = await completeWorkoutSession(user.id, s1.id);
+
+    // No automatic progression results emitted or applied
+    expect(res.progressionResults.length).toBe(0);
+    expect(res.newPersonalRecords.length).toBeGreaterThan(0);
+
+    const bundle = await loadUserBundle(user.id);
+    expect(bundle.sessions.filter((s) => s.status === 'completed').length).toBe(1);
+    expect(bundle.progressionHistory.length).toBe(0);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press')?.current_target_weight_kg).toBe(40);
+    expect(bundle.progressionSettings.find((p) => p.exercise_id === 'ex-barbell-bench-press')?.current_target_reps).toBe(8);
+    expect(bundle.templates[0].cycle_cursor_day_id).toBe(day2.id);
   });
 });

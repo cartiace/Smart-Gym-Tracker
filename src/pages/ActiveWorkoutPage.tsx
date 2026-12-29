@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Pause,
@@ -11,7 +11,7 @@ import {
   MapPin,
 } from 'lucide-react';
 import { Button, ConfirmDialog, EmptyState, Modal, Textarea, Badge } from '../components/ui/primitives';
-import { ExerciseCard } from '../components/workout/ExerciseCard';
+import { ExerciseCard, type RecentExerciseSession } from '../components/workout/ExerciseCard';
 import { ExercisePickerModal } from '../components/workout/ExercisePickerModal';
 import { ExerciseSettingsModal } from '../components/workout/ExerciseSettingsModal';
 import { WorkoutSummaryModal } from '../components/workout/WorkoutSummaryModal';
@@ -22,6 +22,7 @@ import { useRestTimerStore } from '../store/useRestTimerStore';
 import {
   addExerciseToActiveSession,
   addSetToActiveExercise,
+  applyAiSuggestionToActiveExercise,
   cancelActiveSession,
   completeWorkoutSession,
   makeSwappedExercisePermanent,
@@ -36,7 +37,14 @@ import {
   updateActiveSessionNotes,
   updateActiveSet,
 } from '../db/repository';
-import { resolveProgressionGymKey } from '../lib/gym-scope';
+import {
+  getAiApiKey,
+  requestAiExerciseSuggestion,
+  type AiExerciseSuggestion,
+} from '../lib/ai-coach';
+import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../lib/gym-scope';
+import { detectExercisePlateau } from '../lib/progression-engine';
+import { resolveEffectiveTrainingGoal } from '../lib/training-goals';
 import { formatDuration } from '../lib/utils';
 import type { CompletedExercise, CompletedSet, Exercise } from '../types/domain';
 
@@ -46,7 +54,12 @@ export const ActiveWorkoutPage: React.FC = () => {
     activeSession,
     preferences,
     gyms,
+    templates,
     progressionSettings,
+    progressionHistory,
+    sessions,
+    completedExercises,
+    completedSets,
     activeWorkoutCompletion,
     setCompletionResult,
     navigate,
@@ -55,6 +68,16 @@ export const ActiveWorkoutPage: React.FC = () => {
   } = useAppStore();
   const restTimer = useRestTimerStore();
   const unit = preferences?.weight_unit ?? 'kg';
+  const offlineSuggestionsEnabled = preferences?.offline_suggestions_enabled !== false;
+  const aiCoachEnabled = Boolean(preferences?.ai_coach_enabled);
+  const activeTemplate = useMemo(
+    () => (activeSession?.template_id ? templates.find((t) => t.id === activeSession.template_id) ?? null : null),
+    [activeSession?.template_id, templates]
+  );
+
+  const [aiSuggestions, setAiSuggestions] = useState<Record<string, AiExerciseSuggestion>>({});
+  const [aiLoadingByEx, setAiLoadingByEx] = useState<Record<string, boolean>>({});
+  const [aiErrorByEx, setAiErrorByEx] = useState<Record<string, string>>({});
 
   const [, setTick] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -81,6 +104,69 @@ export const ActiveWorkoutPage: React.FC = () => {
     const id = window.setInterval(() => setTick((n) => n + 1), 1000);
     return () => window.clearInterval(id);
   }, [activeSession?.status, activeSession?.id]);
+
+  const recentSessionsByExerciseId = useMemo(() => {
+    const map = new Map<string, RecentExerciseSession[]>();
+    if (!activeSession) return map;
+
+    const completedSessionMap = new Map(
+      sessions
+        .filter((s) => s.status === 'completed' && s.id !== activeSession.id)
+        .map((s) => [s.id, s])
+    );
+    if (completedSessionMap.size === 0) return map;
+
+    const setsByCompletedExId = new Map<string, CompletedSet[]>();
+    for (const st of completedSets) {
+      if (st.is_warmup) continue;
+      const list = setsByCompletedExId.get(st.completed_exercise_id);
+      if (list) list.push(st);
+      else setsByCompletedExId.set(st.completed_exercise_id, [st]);
+    }
+
+    const activeGymId = activeSession.gym_id;
+    const exerciseScopeMap = new Map(
+      activeSession.exercises.map((ce) => [
+        ce.exercise_id,
+        isExerciseSharedAcrossGyms(ce.equipment_type_snapshot),
+      ])
+    );
+
+    for (const ce of completedExercises) {
+      if (ce.status === 'skipped') continue;
+      const isShared = exerciseScopeMap.get(ce.exercise_id);
+      if (isShared === undefined) continue;
+      const s = completedSessionMap.get(ce.session_id);
+      if (!s) continue;
+      if (!isShared && activeGymId && s.gym_id !== activeGymId) continue;
+
+      const sets = (setsByCompletedExId.get(ce.id) ?? []).sort((a, b) => a.set_number - b.set_number);
+      if (!sets.some((st) => st.is_completed && !st.is_skipped)) continue;
+
+      const entry: RecentExerciseSession = {
+        sessionId: s.id,
+        recordedAt: s.completed_at ?? s.started_at,
+        workoutDayName: s.workout_day_name_snapshot,
+        sets: sets.map((st) => ({
+          set_number: st.set_number,
+          weight_kg: st.weight_kg,
+          reps: st.reps,
+          is_completed: st.is_completed,
+          is_skipped: st.is_skipped,
+        })),
+      };
+
+      const existing = map.get(ce.exercise_id);
+      if (existing) existing.push(entry);
+      else map.set(ce.exercise_id, [entry]);
+    }
+
+    for (const list of map.values()) {
+      list.sort((a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime());
+    }
+
+    return map;
+  }, [activeSession, sessions, completedExercises, completedSets]);
 
   if (!activeSession && !activeWorkoutCompletion) {
     return (
@@ -262,6 +348,23 @@ export const ActiveWorkoutPage: React.FC = () => {
               const prog = progressionSettings.find(
                 (p) => p.exercise_id === ce.exercise_id && p.gym_id === gymKey
               );
+              const effectiveGoal = resolveEffectiveTrainingGoal({
+                progression: prog,
+                template: activeTemplate,
+                preferences,
+              });
+              const exHistoryRows = progressionHistory.filter(
+                (h) => h.exercise_id === ce.exercise_id && h.gym_id === gymKey
+              );
+              const plateauInfo = offlineSuggestionsEnabled
+                ? detectExercisePlateau(
+                    exHistoryRows,
+                    prog?.current_target_weight_kg ?? ce.target_weight_kg_snapshot,
+                    unit
+                  )
+                : null;
+              const recents = recentSessionsByExerciseId.get(ce.exercise_id) ?? [];
+
               return (
                 <ExerciseCard
                   key={ce.id}
@@ -269,9 +372,107 @@ export const ActiveWorkoutPage: React.FC = () => {
                   index={idx}
                   totalExercises={activeSession.exercises.length}
                   progression={prog}
+                  effectiveGoal={effectiveGoal}
+                  plateauInfo={plateauInfo}
+                  offlineSuggestionsEnabled={offlineSuggestionsEnabled}
+                  aiCoachEnabled={aiCoachEnabled}
+                  aiSuggestion={aiSuggestions[ce.id] ?? null}
+                  aiLoading={Boolean(aiLoadingByEx[ce.id])}
+                  aiError={aiErrorByEx[ce.id] ?? null}
+                  recentSessions={recents}
                   gymName={activeSession.gym_name_snapshot || 'Main Gym'}
                   showGymScopeBadge={gyms.length > 1}
                   unit={unit}
+                  onAskAi={async (targetCe) => {
+                    if (!currentUser || !preferences) return;
+                    setAiLoadingByEx((prev) => ({ ...prev, [targetCe.id]: true }));
+                    setAiErrorByEx((prev) => {
+                      const next = { ...prev };
+                      delete next[targetCe.id];
+                      return next;
+                    });
+                    try {
+                      const suggestion = await requestAiExerciseSuggestion(
+                        {
+                          provider: preferences.ai_provider ?? 'gemini',
+                          model: preferences.ai_model,
+                          apiKey: getAiApiKey(currentUser.id),
+                          proxyUrl: preferences.ai_proxy_url,
+                        },
+                        {
+                          exerciseName: targetCe.exercise_name_snapshot,
+                          muscleGroup: targetCe.primary_muscle_group_snapshot,
+                          equipmentType: targetCe.equipment_type_snapshot,
+                          trainingGoal: effectiveGoal,
+                          unit,
+                          prescribedSets: targetCe.prescribed_sets_count,
+                          minReps: prog?.min_reps ?? preferences.default_min_reps,
+                          maxReps: prog?.max_reps ?? preferences.default_max_reps,
+                          weightIncrementKg:
+                            prog?.weight_increment_kg ?? preferences.default_weight_increment_kg,
+                          currentTargetWeightKg:
+                            prog?.current_target_weight_kg ?? targetCe.target_weight_kg_snapshot,
+                          currentTargetReps:
+                            prog?.current_target_reps ?? targetCe.target_reps_snapshot,
+                          offlineSuggestionsEnabled,
+                          plateauHolds: plateauInfo?.consecutiveHolds ?? 0,
+                          exerciseNotes: targetCe.notes || '',
+                          sessionNotes: notesDraft || activeSession.notes || '',
+                          recentSessions: recents.slice(0, 5).map((r) => ({
+                            date: r.recordedAt,
+                            sets: r.sets.map((st) => ({
+                              setNumber: st.set_number,
+                              weightKg: st.weight_kg,
+                              reps: st.reps,
+                              completed: st.is_completed,
+                              skipped: st.is_skipped,
+                              effort:
+                                completedSets.find(
+                                  (cs) =>
+                                    cs.session_id === r.sessionId &&
+                                    cs.exercise_id === targetCe.exercise_id &&
+                                    cs.set_number === st.set_number
+                                )?.effort ?? null,
+                            })),
+                          })),
+                        }
+                      );
+                      setAiSuggestions((prev) => ({ ...prev, [targetCe.id]: suggestion }));
+                    } catch (err) {
+                      setAiErrorByEx((prev) => ({
+                        ...prev,
+                        [targetCe.id]:
+                          err instanceof Error ? err.message : 'Unable to reach AI coach.',
+                      }));
+                    } finally {
+                      setAiLoadingByEx((prev) => ({ ...prev, [targetCe.id]: false }));
+                    }
+                  }}
+                  onApplyAiSuggestion={async (ceId, suggestion) => {
+                    if (!currentUser) return;
+                    await applyAiSuggestionToActiveExercise(currentUser.id, ceId, {
+                      weight_kg: suggestion.recommended_weight_kg,
+                      reps: suggestion.recommended_reps,
+                    });
+                    await refresh();
+                    toast({
+                      title: 'AI target applied',
+                      description: 'Uncompleted sets updated.',
+                      variant: 'success',
+                    });
+                  }}
+                  onDismissAiSuggestion={(ceId) => {
+                    setAiSuggestions((prev) => {
+                      const next = { ...prev };
+                      delete next[ceId];
+                      return next;
+                    });
+                    setAiErrorByEx((prev) => {
+                      const next = { ...prev };
+                      delete next[ceId];
+                      return next;
+                    });
+                  }}
                   onUpdateSet={async (setId, patch) => {
                     if (!currentUser) return;
                     const updated = await updateActiveSet(currentUser.id, setId, patch);

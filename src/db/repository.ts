@@ -23,6 +23,7 @@ import type {
 import { STARTER_BLUEPRINTS } from '../data/starter-blueprints';
 import { createId, KG_TO_LBS, nowIso, roundWeight } from '../lib/utils';
 import { generateSalt, hashPassword, verifyPassword } from '../lib/crypto';
+import { resolveEffectiveTrainingGoal } from '../lib/training-goals';
 import { DEFAULT_PROGRESSION_CONFIG, evaluateExerciseProgression } from '../lib/progression-engine';
 import { computeNextCycleCursor } from '../lib/cycle-engine';
 import { detectNewPersonalRecords } from '../lib/analytics-engine';
@@ -59,6 +60,12 @@ const DEFAULT_PREFS_VALUES = {
   active_template_id: null,
   active_gym_id: null,
   last_completed_day_id: null,
+  default_training_goal: 'hypertrophy' as const,
+  offline_suggestions_enabled: true,
+  ai_coach_enabled: false,
+  ai_provider: 'gemini' as const,
+  ai_model: 'gemini-2.5-flash',
+  ai_proxy_url: '',
 };
 
 // ---------------- AUTH & PROFILES ----------------
@@ -397,7 +404,7 @@ export async function updateUserPreferences(
 
 export async function createWorkoutTemplate(
   userId: string,
-  params: { name: string; description?: string; setActive?: boolean }
+  params: { name: string; description?: string; training_goal?: WorkoutTemplate['training_goal']; setActive?: boolean }
 ): Promise<WorkoutTemplate> {
   const ts = nowIso();
   const existing = await db.workout_templates.where('user_id').equals(userId).toArray();
@@ -408,6 +415,7 @@ export async function createWorkoutTemplate(
     user_id: userId,
     name: params.name.trim(),
     description: (params.description ?? '').trim(),
+    training_goal: params.training_goal ?? null,
     is_active: shouldActivate,
     cycle_cursor_day_id: null,
     cycle_position: 0,
@@ -513,7 +521,7 @@ export async function createTemplateFromBlueprint(
 export async function updateWorkoutTemplate(
   userId: string,
   templateId: string,
-  patch: Partial<Pick<WorkoutTemplate, 'name' | 'description' | 'cycle_cursor_day_id' | 'cycle_position'>>
+  patch: Partial<Pick<WorkoutTemplate, 'name' | 'description' | 'training_goal' | 'cycle_cursor_day_id' | 'cycle_position'>>
 ): Promise<void> {
   const existing = await db.workout_templates.get(templateId);
   if (!existing || existing.user_id !== userId) throw new Error('Template not found');
@@ -987,7 +995,7 @@ export async function updateProgressionSettings(
   patch: Partial<
     Pick<
       ProgressionSettings,
-      'enabled' | 'min_reps' | 'max_reps' | 'weight_increment_kg' | 'default_sets' | 'starting_weight_kg'
+      'enabled' | 'training_goal' | 'min_reps' | 'max_reps' | 'weight_increment_kg' | 'default_sets' | 'starting_weight_kg'
     >
   >,
   gymIdOverride?: string | null
@@ -1719,7 +1727,7 @@ export async function removeSetFromActiveExercise(userId: string, setId: string)
 export async function updateActiveSet(
   userId: string,
   setId: string,
-  patch: Partial<Pick<CompletedSet, 'weight_kg' | 'reps' | 'is_completed' | 'is_skipped' | 'is_warmup' | 'notes'>>
+  patch: Partial<Pick<CompletedSet, 'weight_kg' | 'reps' | 'is_completed' | 'is_skipped' | 'is_warmup' | 'effort' | 'notes'>>
 ): Promise<CompletedSet | null> {
   const target = await db.completed_sets.get(setId);
   if (!target || target.user_id !== userId) return null;
@@ -1941,6 +1949,38 @@ export async function deleteWorkoutSession(userId: string, sessionId: string): P
 
 // ---------------- COMPLETE WORKOUT (ATOMIC TRANSACTION) ----------------
 
+export async function applyAiSuggestionToActiveExercise(
+  userId: string,
+  completedExerciseId: string,
+  params: { weight_kg: number; reps: number }
+): Promise<void> {
+  const ce = await db.completed_exercises.get(completedExerciseId);
+  if (!ce || ce.user_id !== userId) return;
+  const session = await db.workout_sessions.get(ce.session_id);
+  if (!session || session.status === 'completed') return;
+  const ts = nowIso();
+  const nextW = roundWeight(Math.max(0, params.weight_kg));
+  const nextR = Math.max(1, Math.floor(params.reps));
+
+  await db.transaction('rw', db.completed_exercises, db.completed_sets, async () => {
+    await db.completed_exercises.update(ce.id, {
+      target_weight_kg_snapshot: nextW,
+      target_reps_snapshot: nextR,
+      updated_at: ts,
+    });
+    const sets = await db.completed_sets.where('completed_exercise_id').equals(ce.id).toArray();
+    for (const s of sets) {
+      if (!s.is_completed && !s.is_skipped && !s.is_warmup) {
+        await db.completed_sets.update(s.id, {
+          weight_kg: nextW,
+          reps: nextR,
+          updated_at: ts,
+        });
+      }
+    }
+  });
+}
+
 export async function completeWorkoutSession(
   userId: string,
   sessionId: string
@@ -1950,6 +1990,8 @@ export async function completeWorkoutSession(
   if (session.status === 'completed') throw new Error('Workout is already completed');
 
   const prefs = await ensureUserPreferences(userId);
+  const offlineSuggestionsEnabled = prefs.offline_suggestions_enabled !== false;
+  const sessionTemplate = session.template_id ? await db.workout_templates.get(session.template_id) : null;
   const completedAt = nowIso();
   const endMs = new Date(completedAt).getTime();
   const startMs = new Date(session.started_at).getTime();
@@ -2024,13 +2066,18 @@ export async function completeWorkoutSession(
       });
     }
 
-    // Only evaluate progression if exercise wasn't skipped AND user interacted with it
+    // Only evaluate offline progression if enabled AND exercise wasn't skipped AND user interacted with it
     // (completed at least one set OR explicitly skipped at least one set).
-    if (ce.status === 'skipped' || (completedWorking.length === 0 && skippedWorking.length === 0)) {
+    if (!offlineSuggestionsEnabled || ce.status === 'skipped' || (completedWorking.length === 0 && skippedWorking.length === 0)) {
       continue;
     }
 
     const settings = await getOrCreateProgressionSettings(userId, ce.exercise_id, session.gym_id);
+    const effectiveGoal = resolveEffectiveTrainingGoal({
+      progression: settings,
+      template: sessionTemplate,
+      preferences: prefs,
+    });
     const actualRecords: ActualSetRecord[] = workingSets.map((s) => ({
       setNumber: s.set_number,
       weightKg: s.weight_kg,
@@ -2038,6 +2085,7 @@ export async function completeWorkoutSession(
       isCompleted: s.is_completed,
       isSkipped: s.is_skipped,
       isWarmup: s.is_warmup,
+      effort: s.effort ?? null,
     }));
 
     const rawTargetWeight = settings.current_target_weight_kg ?? ce.target_weight_kg_snapshot;
@@ -2051,6 +2099,7 @@ export async function completeWorkoutSession(
 
     const evalResult = evaluateExerciseProgression({
       enabled: settings.enabled,
+      trainingGoal: effectiveGoal,
       minReps: settings.min_reps,
       maxReps: settings.max_reps,
       weightIncrementKg: settings.weight_increment_kg,

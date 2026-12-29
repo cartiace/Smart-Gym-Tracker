@@ -4,6 +4,16 @@ export type WorkoutDayType = 'workout' | 'rest';
 export type SessionStatus = 'active' | 'paused' | 'completed' | 'cancelled';
 export type CompletedExerciseStatus = 'pending' | 'in_progress' | 'completed' | 'skipped';
 export type ProgressionMethod = 'all_sets_together';
+export type TrainingGoal =
+  | 'hypertrophy'
+  | 'strength'
+  | 'endurance'
+  | 'plyo'
+  | 'power'
+  | 'maintenance'
+  | 'custom';
+export type SetEffort = 'easy' | 'good' | 'hard' | 'max';
+export type AiProvider = 'gemini' | 'openai' | 'custom_proxy';
 export type ProgressionOutcome =
   | 'rep_increase'
   | 'weight_increase'
@@ -84,6 +94,12 @@ export interface UserPreferences {
   active_template_id: string | null;
   active_gym_id: string | null;
   last_completed_day_id: string | null;
+  default_training_goal?: TrainingGoal;
+  offline_suggestions_enabled?: boolean;
+  ai_coach_enabled?: boolean;
+  ai_provider?: AiProvider;
+  ai_model?: string;
+  ai_proxy_url?: string;
   updated_at: string;
 }
 
@@ -92,6 +108,7 @@ export interface WorkoutTemplate {
   user_id: string;
   name: string;
   description: string;
+  training_goal?: TrainingGoal | null;
   is_active: boolean;
   cycle_cursor_day_id: string | null;
   cycle_position: number;
@@ -149,6 +166,7 @@ export interface ProgressionSettings {
   exercise_id: string;
   enabled: boolean;
   method: ProgressionMethod;
+  training_goal?: TrainingGoal | null;
   min_reps: number;
   max_reps: number;
   weight_increment_kg: number;
@@ -232,6 +250,7 @@ export interface CompletedSet {
   is_completed: boolean;
   is_skipped: boolean;
   is_warmup: boolean;
+  effort?: SetEffort | null;
   completed_at: string | null;
   notes: string;
   created_at: string;
@@ -245,6 +264,7 @@ export interface ActualSetRecord {
   isCompleted: boolean;
   isSkipped: boolean;
   isWarmup?: boolean;
+  effort?: SetEffort | null;
 }
 
 export interface ExerciseProgressionHistory {

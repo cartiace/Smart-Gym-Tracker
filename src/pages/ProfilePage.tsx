@@ -17,6 +17,9 @@ import {
   Trash2,
   Edit3,
   Check,
+  Sparkles,
+  KeyRound,
+  Cpu,
 } from 'lucide-react';
 import { Card, Button, Input, Label, Select, Switch, Badge, ConfirmDialog } from '../components/ui/primitives';
 import { useAppStore } from '../store/useAppStore';
@@ -34,10 +37,12 @@ import {
   updateGym,
   updateUserPreferences,
 } from '../db/repository';
+import { clearAiApiKey, DEFAULT_AI_MODELS, getAiApiKey, setAiApiKey } from '../lib/ai-coach';
+import { TRAINING_GOAL_LIST, TRAINING_GOAL_PRESETS } from '../lib/training-goals';
 import { displayToKg, kgToDisplay } from '../lib/utils';
 import { saveOrShareBinaryFile, saveOrShareTextFile } from '../lib/export-file';
 import { preferencesSchema } from '../lib/validation';
-import type { ThemeMode, WeightUnit } from '../types/domain';
+import type { AiProvider, ThemeMode, TrainingGoal, WeightUnit } from '../types/domain';
 
 export const ProfilePage: React.FC = () => {
   const {
@@ -65,6 +70,11 @@ export const ProfilePage: React.FC = () => {
     String(kgToDisplay(preferences?.default_weight_increment_kg ?? 2.5, unit))
   );
   const [restSec, setRestSec] = useState(String(preferences?.default_rest_seconds ?? 90));
+  const [defaultGoal, setDefaultGoal] = useState<TrainingGoal>(preferences?.default_training_goal ?? 'hypertrophy');
+  const [aiProvider, setAiProvider] = useState<AiProvider>(preferences?.ai_provider ?? 'gemini');
+  const [aiModel, setAiModel] = useState(preferences?.ai_model ?? DEFAULT_AI_MODELS[preferences?.ai_provider ?? 'gemini']);
+  const [aiProxyUrl, setAiProxyUrl] = useState(preferences?.ai_proxy_url ?? '');
+  const [aiKeyDraft, setAiKeyDraft] = useState(() => (currentUser ? getAiApiKey(currentUser.id) : ''));
   const [syncing, setSyncing] = useState(false);
   const [exportingSheet, setExportingSheet] = useState(false);
 
@@ -74,7 +84,27 @@ export const ProfilePage: React.FC = () => {
     setMaxReps(String(preferences.default_max_reps));
     setIncDisplay(String(kgToDisplay(preferences.default_weight_increment_kg, preferences.weight_unit)));
     setRestSec(String(preferences.default_rest_seconds));
-  }, [preferences?.weight_unit, preferences?.default_weight_increment_kg, preferences?.default_min_reps, preferences?.default_max_reps, preferences?.default_rest_seconds]);
+    setDefaultGoal(preferences.default_training_goal ?? 'hypertrophy');
+    const nextProvider = preferences.ai_provider ?? 'gemini';
+    setAiProvider(nextProvider);
+    setAiModel(preferences.ai_model || DEFAULT_AI_MODELS[nextProvider]);
+    setAiProxyUrl(preferences.ai_proxy_url ?? '');
+  }, [
+    preferences?.weight_unit,
+    preferences?.default_weight_increment_kg,
+    preferences?.default_min_reps,
+    preferences?.default_max_reps,
+    preferences?.default_rest_seconds,
+    preferences?.default_training_goal,
+    preferences?.ai_provider,
+    preferences?.ai_model,
+    preferences?.ai_proxy_url,
+  ]);
+
+  React.useEffect(() => {
+    if (!currentUser) return;
+    setAiKeyDraft(getAiApiKey(currentUser.id));
+  }, [currentUser?.id]);
 
   if (!currentUser || !preferences) return null;
 
@@ -84,6 +114,12 @@ export const ProfilePage: React.FC = () => {
     auto_start_rest_timer: boolean;
     sound_enabled: boolean;
     vibration_enabled: boolean;
+    default_training_goal: TrainingGoal;
+    offline_suggestions_enabled: boolean;
+    ai_coach_enabled: boolean;
+    ai_provider: AiProvider;
+    ai_model: string;
+    ai_proxy_url: string;
   }>) => {
     const nextUnit = patch?.weight_unit ?? unit;
     const incKg = displayToKg(Number(incDisplay), unit);
@@ -97,6 +133,13 @@ export const ProfilePage: React.FC = () => {
       sound_enabled: patch?.sound_enabled ?? preferences.sound_enabled,
       vibration_enabled: patch?.vibration_enabled ?? preferences.vibration_enabled,
       theme: patch?.theme ?? preferences.theme,
+      default_training_goal: patch?.default_training_goal ?? defaultGoal,
+      offline_suggestions_enabled:
+        patch?.offline_suggestions_enabled ?? (preferences.offline_suggestions_enabled !== false),
+      ai_coach_enabled: patch?.ai_coach_enabled ?? Boolean(preferences.ai_coach_enabled),
+      ai_provider: patch?.ai_provider ?? aiProvider,
+      ai_model: patch?.ai_model ?? aiModel,
+      ai_proxy_url: patch?.ai_proxy_url ?? aiProxyUrl,
     });
 
     if (!parsed.success) {
@@ -459,6 +502,195 @@ export const ProfilePage: React.FC = () => {
             </div>
           </div>
         </div>
+      </Card>
+
+      {/* Coaching & AI Suggestions */}
+      <Card className="p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
+            <Sparkles className="h-4.5 w-4.5 text-[var(--accent)]" /> Coaching &amp; AI Suggestions
+          </h2>
+          <Badge
+            variant={
+              preferences.offline_suggestions_enabled === false && !preferences.ai_coach_enabled
+                ? 'muted'
+                : 'accent'
+            }
+          >
+            {preferences.offline_suggestions_enabled === false && !preferences.ai_coach_enabled
+              ? 'Pure Manual Mode'
+              : preferences.ai_coach_enabled && preferences.offline_suggestions_enabled !== false
+              ? 'Hybrid (Offline + AI)'
+              : preferences.ai_coach_enabled
+              ? 'AI Only'
+              : 'Offline Engine'}
+          </Badge>
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+            <div>
+              <div className="text-sm font-semibold text-[var(--text)] flex items-center gap-1.5">
+                <Cpu className="h-4 w-4 text-[var(--accent)]" /> Offline Goal-Based Suggestions
+              </div>
+              <div className="text-xs text-[var(--text-muted)]">
+                Auto-calculates rep/weight targets &amp; plateau hints locally with zero internet. Turn off for pure manual tracking.
+              </div>
+            </div>
+            <Switch
+              checked={preferences.offline_suggestions_enabled !== false}
+              onCheckedChange={(val) => handleSavePrefs({ offline_suggestions_enabled: val })}
+              ariaLabel="Toggle offline goal-based suggestions"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+            <div>
+              <div className="text-sm font-semibold text-[var(--text)] flex items-center gap-1.5">
+                <Sparkles className="h-4 w-4 text-[var(--info)]" /> AI Coach (On-Demand)
+              </div>
+              <div className="text-xs text-[var(--text-muted)]">
+                Adds “Ask AI” inside workouts &amp; AI Reviews on Analytics using your own API key or proxy.
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(preferences.ai_coach_enabled)}
+              onCheckedChange={(val) => handleSavePrefs({ ai_coach_enabled: val })}
+              ariaLabel="Toggle AI Coach"
+            />
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-[var(--border)] space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-end">
+            <div>
+              <Label>Default Training Goal</Label>
+              <Select
+                value={defaultGoal}
+                onChange={(e) => {
+                  const g = e.target.value as TrainingGoal;
+                  setDefaultGoal(g);
+                  void handleSavePrefs({ default_training_goal: g });
+                }}
+              >
+                {TRAINING_GOAL_LIST.map((g) => (
+                  <option key={g} value={g}>
+                    {TRAINING_GOAL_PRESETS[g].label}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-11"
+              onClick={() => {
+                const preset = TRAINING_GOAL_PRESETS[defaultGoal];
+                setMinReps(String(preset.minReps));
+                setMaxReps(String(preset.maxReps));
+                setIncDisplay(String(kgToDisplay(preset.weightIncrementKg, unit)));
+                setRestSec(String(preset.restSeconds));
+                toast({
+                  title: `${preset.shortLabel} preset loaded`,
+                  description: 'Click "Save Progression Defaults" below to apply.',
+                });
+              }}
+            >
+              Load Goal Preset
+            </Button>
+          </div>
+          <p className="text-xs text-[var(--text-dim)]">
+            {TRAINING_GOAL_PRESETS[defaultGoal].description} You can override the goal per split or per exercise anytime.
+          </p>
+        </div>
+
+        {preferences.ai_coach_enabled && (
+          <div className="pt-3 border-t border-[var(--border)] space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <Label>AI Provider</Label>
+                <Select
+                  value={aiProvider}
+                  onChange={(e) => {
+                    const p = e.target.value as AiProvider;
+                    setAiProvider(p);
+                    setAiModel(DEFAULT_AI_MODELS[p]);
+                  }}
+                >
+                  <option value="gemini">Google Gemini (BYOK)</option>
+                  <option value="openai">OpenAI (BYOK)</option>
+                  <option value="custom_proxy">Custom Proxy / OpenAI-Compatible</option>
+                </Select>
+              </div>
+              <div>
+                <Label>Model Name</Label>
+                <Input
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                  placeholder={DEFAULT_AI_MODELS[aiProvider]}
+                />
+              </div>
+            </div>
+
+            {aiProvider === 'custom_proxy' && (
+              <div>
+                <Label>Proxy Endpoint URL</Label>
+                <Input
+                  value={aiProxyUrl}
+                  onChange={(e) => setAiProxyUrl(e.target.value)}
+                  placeholder="https://your-worker.workers.dev/v1/chat/completions"
+                />
+              </div>
+            )}
+
+            <div>
+              <Label className="flex items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" /> API Key (Device-Only)
+              </Label>
+              <div className="flex gap-2">
+                <Input
+                  type="password"
+                  value={aiKeyDraft}
+                  onChange={(e) => setAiKeyDraft(e.target.value)}
+                  placeholder={
+                    aiProvider === 'custom_proxy' ? 'Optional bearer token' : 'Paste your API key'
+                  }
+                  className="flex-1"
+                />
+                {aiKeyDraft && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      clearAiApiKey(currentUser.id);
+                      setAiKeyDraft('');
+                      toast({ title: 'API key cleared from device' });
+                    }}
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+              <p className="text-[11px] text-[var(--text-dim)] mt-1">
+                Stored only in this device’s local storage and <strong>never</strong> included in JSON backups or Excel exports. All numeric weight suggestions are safety-clamped before applying.
+              </p>
+            </div>
+
+            <Button
+              size="sm"
+              onClick={async () => {
+                setAiApiKey(currentUser.id, aiKeyDraft);
+                await handleSavePrefs({
+                  ai_provider: aiProvider,
+                  ai_model: aiModel.trim() || DEFAULT_AI_MODELS[aiProvider],
+                  ai_proxy_url: aiProxyUrl.trim(),
+                });
+              }}
+            >
+              Save AI Settings
+            </Button>
+          </div>
+        )}
       </Card>
 
       {/* Progressive Overload Defaults */}

@@ -54,8 +54,9 @@ import {
 import { STARTER_BLUEPRINTS } from '../data/starter-blueprints';
 import { resolveCycleState } from '../lib/cycle-engine';
 import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../lib/gym-scope';
+import { TRAINING_GOAL_LIST, TRAINING_GOAL_PRESETS } from '../lib/training-goals';
 import { formatTargetPattern } from '../lib/utils';
-import type { WorkoutDay, WorkoutDayType, WorkoutExercise, WorkoutTemplate } from '../types/domain';
+import type { TrainingGoal, WorkoutDay, WorkoutDayType, WorkoutExercise, WorkoutTemplate } from '../types/domain';
 
 export const WorkoutsPage: React.FC = () => {
   const currentUser = useAuthStore((s) => s.currentUser);
@@ -102,6 +103,7 @@ export const WorkoutsPage: React.FC = () => {
   const [templateModal, setTemplateModal] = useState<{ open: boolean; editing: WorkoutTemplate | null }>({ open: false, editing: null });
   const [tplName, setTplName] = useState('');
   const [tplDesc, setTplDesc] = useState('');
+  const [tplGoal, setTplGoal] = useState<string>('inherit');
 
   const [dayModal, setDayModal] = useState<{ open: boolean; editing: WorkoutDay | null }>({ open: false, editing: null });
   const [dayName, setDayName] = useState('');
@@ -126,10 +128,19 @@ export const WorkoutsPage: React.FC = () => {
     e.preventDefault();
     if (!currentUser || !tplName.trim()) return;
     if (templateModal.editing) {
-      await updateWorkoutTemplate(currentUser.id, templateModal.editing.id, { name: tplName, description: tplDesc });
+      await updateWorkoutTemplate(currentUser.id, templateModal.editing.id, {
+        name: tplName,
+        description: tplDesc,
+        training_goal: tplGoal === 'inherit' ? null : (tplGoal as TrainingGoal),
+      });
       toast({ title: 'Split updated', variant: 'success' });
     } else {
-      const created = await createWorkoutTemplate(currentUser.id, { name: tplName, description: tplDesc, setActive: true });
+      const created = await createWorkoutTemplate(currentUser.id, {
+        name: tplName,
+        description: tplDesc,
+        training_goal: tplGoal === 'inherit' ? null : (tplGoal as TrainingGoal),
+        setActive: true,
+      });
       setSelectedTemplateId(created.id);
       toast({ title: 'Split created', description: 'Now add your training blocks.', variant: 'success' });
     }
@@ -247,6 +258,7 @@ export const WorkoutsPage: React.FC = () => {
               onClick={() => {
                 setTplName('');
                 setTplDesc('');
+                setTplGoal('inherit');
                 setTemplateModal({ open: true, editing: null });
               }}
             >
@@ -264,7 +276,7 @@ export const WorkoutsPage: React.FC = () => {
               description="Create a completely custom split of any length (3 days, 4 days, 5 days, 7+ days with rest blocks) — or optionally copy an editable starter blueprint."
               action={
                 <div className="flex flex-wrap gap-2 justify-center">
-                  <Button onClick={() => { setTplName(''); setTplDesc(''); setTemplateModal({ open: true, editing: null }); }}>
+                  <Button onClick={() => { setTplName(''); setTplDesc(''); setTplGoal('inherit'); setTemplateModal({ open: true, editing: null }); }}>
                     <Plus className="h-4 w-4" /> Create Custom Split
                   </Button>
                   <Button variant="secondary" onClick={() => setBlueprintOpen(true)}>
@@ -310,6 +322,9 @@ export const WorkoutsPage: React.FC = () => {
                         <h2 className="font-display text-xl font-bold text-[var(--text)]">{viewingTemplate.name}</h2>
                         {viewingTemplate.is_active && <Badge variant="accent">Active Cycle</Badge>}
                         <Badge variant="muted">{templateDays.length}-block cycle</Badge>
+                        {viewingTemplate.training_goal && (
+                          <Badge variant="info">{TRAINING_GOAL_PRESETS[viewingTemplate.training_goal].shortLabel}</Badge>
+                        )}
                       </div>
                       {viewingTemplate.description && (
                         <p className="text-xs text-[var(--text-muted)] mt-1">{viewingTemplate.description}</p>
@@ -358,6 +373,7 @@ export const WorkoutsPage: React.FC = () => {
                         onClick={() => {
                           setTplName(viewingTemplate.name);
                           setTplDesc(viewingTemplate.description);
+                          setTplGoal(viewingTemplate.training_goal ?? 'inherit');
                           setTemplateModal({ open: true, editing: viewingTemplate });
                         }}
                       >
@@ -681,6 +697,17 @@ export const WorkoutsPage: React.FC = () => {
           <div>
             <Label>Description (Optional)</Label>
             <Textarea value={tplDesc} onChange={(e) => setTplDesc(e.target.value)} placeholder="Goal, focus, or rotation notes..." />
+          </div>
+          <div>
+            <Label>Training Goal (Optional)</Label>
+            <Select value={tplGoal} onChange={(e) => setTplGoal(e.target.value)}>
+              <option value="inherit">Use Global Default</option>
+              {TRAINING_GOAL_LIST.map((g) => (
+                <option key={g} value={g}>
+                  {TRAINING_GOAL_PRESETS[g].label}
+                </option>
+              ))}
+            </Select>
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setTemplateModal({ open: false, editing: null })}>Cancel</Button>

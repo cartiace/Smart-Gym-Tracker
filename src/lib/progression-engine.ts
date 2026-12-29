@@ -1,8 +1,17 @@
-import type { ActualSetRecord, ProgressionOutcome, ProgressionSettings, WeightUnit } from '../types/domain';
+import type {
+  ActualSetRecord,
+  ExerciseProgressionHistory,
+  ProgressionOutcome,
+  ProgressionSettings,
+  TrainingGoal,
+  WeightUnit,
+} from '../types/domain';
+import { getTrainingGoalPreset } from './training-goals';
 import { formatTargetPattern, formatWeight, roundWeight } from './utils';
 
 export interface ProgressionEvaluationInput {
   enabled: boolean;
+  trainingGoal?: TrainingGoal | null;
   minReps: number;
   maxReps: number;
   weightIncrementKg: number;
@@ -11,6 +20,13 @@ export interface ProgressionEvaluationInput {
   currentTargetReps: number | null;
   sets: ActualSetRecord[];
   unit?: WeightUnit;
+}
+
+export interface PlateauInfo {
+  isPlateau: boolean;
+  consecutiveHolds: number;
+  deloadWeightKg: number | null;
+  suggestion: string | null;
 }
 
 export interface ProgressionEvaluationResult {
@@ -63,6 +79,8 @@ export const DEFAULT_PROGRESSION_CONFIG = {
  */
 export function evaluateExerciseProgression(input: ProgressionEvaluationInput): ProgressionEvaluationResult {
   const unit: WeightUnit = input.unit ?? 'kg';
+  const goal: TrainingGoal = input.trainingGoal ?? 'hypertrophy';
+  const goalPreset = getTrainingGoalPreset(goal);
   const minReps = Math.max(1, Math.floor(input.minReps));
   const maxReps = Math.max(minReps, Math.floor(input.maxReps));
   const weightIncrementKg = Math.max(0.1, roundWeight(input.weightIncrementKg));
@@ -121,9 +139,29 @@ export function evaluateExerciseProgression(input: ProgressionEvaluationInput): 
     };
   }
 
+  if (goal === 'maintenance') {
+    return {
+      outcome: 'hold',
+      previousTargetWeightKg,
+      previousTargetReps,
+      nextWeightKg: previousTargetWeightKg,
+      nextReps: previousTargetReps,
+      prescribedSets,
+      completedPrescribedCount: completedPrescribedSets.length,
+      setsHittingTarget,
+      setsHittingMax,
+      cycleCompleted: false,
+      reason: `Maintenance / deload goal active — holding at ${formatTargetPattern(previousTargetWeightKg, previousTargetReps, prescribedSets, unit)} to preserve strength while recovering.`,
+    };
+  }
+
   const hasAllPrescribedSets =
     prescribedSlice.length >= prescribedSets &&
     completedPrescribedSets.length === prescribedSets;
+
+  const anyMaxEffort = prescribedSlice.some((s) => s.effort === 'max');
+  const allEasyEffort =
+    hasAllPrescribedSets && prescribedSlice.every((s) => s.effort === 'easy');
 
   const allHitMax =
     hasAllPrescribedSets &&
@@ -144,7 +182,41 @@ export function evaluateExerciseProgression(input: ProgressionEvaluationInput): 
         Math.min(...prescribedSlice.map((s) => s.weightKg))
       )
     );
+
+    if (!goalPreset.progressLoadAutomatically) {
+      return {
+        outcome: 'hold',
+        previousTargetWeightKg,
+        previousTargetReps,
+        nextWeightKg: achievedFloorWeight,
+        nextReps: maxReps,
+        prescribedSets,
+        completedPrescribedCount: completedPrescribedSets.length,
+        setsHittingTarget,
+        setsHittingMax,
+        cycleCompleted: false,
+        reason: `${goalPreset.shortLabel} mode: all ${prescribedSets} sets hit ${maxReps}+ reps. Holding load at ${formatWeight(achievedFloorWeight, unit)} to prioritize speed, height, and landing quality (adjust weight manually if desired).`,
+      };
+    }
+
+    if (goalPreset.explosiveFocus && anyMaxEffort) {
+      return {
+        outcome: 'hold',
+        previousTargetWeightKg,
+        previousTargetReps,
+        nextWeightKg: achievedFloorWeight,
+        nextReps: maxReps,
+        prescribedSets,
+        completedPrescribedCount: completedPrescribedSets.length,
+        setsHittingTarget,
+        setsHittingMax,
+        cycleCompleted: false,
+        reason: `${goalPreset.shortLabel} mode: hit ${maxReps} reps, but at least one set was tagged Max effort. Repeating ${formatWeight(achievedFloorWeight, unit)} × ${maxReps} until bar speed stays crisp.`,
+      };
+    }
+
     const nextWeightKg = roundWeight(achievedFloorWeight + weightIncrementKg);
+    const effortNote = anyMaxEffort ? ' Keep form sharp at the new weight.' : '';
     return {
       outcome: 'weight_increase',
       previousTargetWeightKg,
@@ -156,11 +228,27 @@ export function evaluateExerciseProgression(input: ProgressionEvaluationInput): 
       setsHittingTarget,
       setsHittingMax,
       cycleCompleted: true,
-      reason: `All ${prescribedSets} prescribed sets hit ${maxReps}+ reps at ${formatWeight(achievedFloorWeight, unit)}. Increasing weight by ${formatWeight(weightIncrementKg, unit)} and resetting to ${minReps} reps.`,
+      reason: `All ${prescribedSets} prescribed sets hit ${maxReps}+ reps at ${formatWeight(achievedFloorWeight, unit)}. Increasing weight by ${formatWeight(weightIncrementKg, unit)} and resetting to ${minReps} reps.${effortNote}`,
     };
   }
 
   if (allHitTarget) {
+    if (goal === 'plyo' && anyMaxEffort) {
+      return {
+        outcome: 'hold',
+        previousTargetWeightKg,
+        previousTargetReps,
+        nextWeightKg: previousTargetWeightKg,
+        nextReps: previousTargetReps,
+        prescribedSets,
+        completedPrescribedCount: completedPrescribedSets.length,
+        setsHittingTarget,
+        setsHittingMax,
+        cycleCompleted: false,
+        reason: `Plyo mode: at least one set was tagged Max effort. Holding at ${formatTargetPattern(previousTargetWeightKg, previousTargetReps, prescribedSets, unit)} to protect explosiveness and rest fully between sets.`,
+      };
+    }
+
     const achievedFloorWeight = roundWeight(
       Math.max(
         previousTargetWeightKg,
@@ -168,7 +256,8 @@ export function evaluateExerciseProgression(input: ProgressionEvaluationInput): 
       )
     );
     const minAchievedReps = Math.min(...prescribedSlice.map((s) => s.reps));
-    const nextReps = Math.min(maxReps, Math.max(previousTargetReps, minAchievedReps) + 1);
+    const repJump = allEasyEffort && previousTargetReps + 1 < maxReps ? 2 : 1;
+    const nextReps = Math.min(maxReps, Math.max(previousTargetReps, minAchievedReps) + repJump);
     const exceededTarget = minAchievedReps > previousTargetReps;
 
     return {
@@ -182,7 +271,9 @@ export function evaluateExerciseProgression(input: ProgressionEvaluationInput): 
       setsHittingTarget,
       setsHittingMax,
       cycleCompleted: false,
-      reason: exceededTarget
+      reason: allEasyEffort && repJump === 2
+        ? `All ${prescribedSets} sets hit ${minAchievedReps}+ reps and felt Easy — fast-tracking +2 reps to ${nextReps} reps at ${formatWeight(achievedFloorWeight, unit)}.`
+        : exceededTarget
         ? `Exceeded target (${previousTargetReps} reps) — all ${prescribedSets} sets reached ${minAchievedReps}+ reps at ${formatWeight(achievedFloorWeight, unit)}. Advancing to ${nextReps} reps.`
         : `All ${prescribedSets} prescribed sets achieved ${previousTargetReps} reps at ${formatWeight(achievedFloorWeight, unit)}. Increasing rep target by +1 to ${nextReps} reps.`,
     };
@@ -240,17 +331,60 @@ export function evaluateExerciseProgression(input: ProgressionEvaluationInput): 
 }
 
 /**
+ * Detects a plateau when the most recent 3+ progression events for an exercise (in the same gym scope)
+ * ended in 'hold' with no upward progress.
+ */
+export function detectExercisePlateau(
+  historyRows: Pick<ExerciseProgressionHistory, 'recorded_at' | 'outcome' | 'next_recommended_weight_kg' | 'session_id'>[],
+  currentTargetWeightKg: number | null,
+  unit: WeightUnit = 'kg'
+): PlateauInfo {
+  const sessionEvents = [...historyRows]
+    .filter((h) => h.session_id !== null)
+    .sort((a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime());
+
+  let consecutiveHolds = 0;
+  for (const ev of sessionEvents) {
+    if (ev.outcome === 'hold') {
+      consecutiveHolds += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (consecutiveHolds < 3) {
+    return { isPlateau: false, consecutiveHolds, deloadWeightKg: null, suggestion: null };
+  }
+
+  const baseWeight = currentTargetWeightKg ?? sessionEvents[0]?.next_recommended_weight_kg ?? 0;
+  const deloadWeightKg = baseWeight > 0 ? roundWeight(Math.round(baseWeight * 0.9 * 2) / 2) : null;
+  const suggestion =
+    deloadWeightKg !== null
+      ? `Plateau detected (${consecutiveHolds} holds in a row). Consider a 10% deload to ${formatWeight(deloadWeightKg, unit)}, extra recovery, or swapping variation.`
+      : `Plateau detected (${consecutiveHolds} holds in a row). Consider a brief deload, extra rest, or a variation swap.`;
+
+  return {
+    isPlateau: true,
+    consecutiveHolds,
+    deloadWeightKg,
+    suggestion,
+  };
+}
+
+/**
  * Generates live next-workout preview text for an exercise card while the user logs sets.
  */
 export function buildLiveProgressionPreview(
   settings: Pick<
     ProgressionSettings,
-    'enabled' | 'min_reps' | 'max_reps' | 'weight_increment_kg' | 'current_target_weight_kg' | 'current_target_reps' | 'manual_override' | 'manual_override_reason'
+    'enabled' | 'training_goal' | 'min_reps' | 'max_reps' | 'weight_increment_kg' | 'current_target_weight_kg' | 'current_target_reps' | 'manual_override' | 'manual_override_reason'
   >,
   prescribedSetsCount: number,
   sets: ActualSetRecord[],
   unit: WeightUnit
 ): LiveProgressionPreview {
+  const goal: TrainingGoal = settings.training_goal ?? 'hypertrophy';
+  const goalPreset = getTrainingGoalPreset(goal);
   const workingSets = [...sets]
     .filter((s) => !s.isWarmup)
     .sort((a, b) => a.setNumber - b.setNumber);
@@ -259,6 +393,7 @@ export function buildLiveProgressionPreview(
 
   const evaluation = evaluateExerciseProgression({
     enabled: settings.enabled,
+    trainingGoal: goal,
     minReps: settings.min_reps,
     maxReps: settings.max_reps,
     weightIncrementKg: settings.weight_increment_kg,
@@ -281,7 +416,9 @@ export function buildLiveProgressionPreview(
   const nextIfSuccessLabel = isAwaitingWeight
     ? `${prescribedSetsCount} sets × ${Math.min(settings.max_reps, targetR + 1)} reps`
     : targetR >= settings.max_reps
-    ? formatTargetPattern(roundWeight(targetW + settings.weight_increment_kg), settings.min_reps, prescribedSetsCount, unit)
+    ? !goalPreset.progressLoadAutomatically
+      ? currentTargetLabel
+      : formatTargetPattern(roundWeight(targetW + settings.weight_increment_kg), settings.min_reps, prescribedSetsCount, unit)
     : formatTargetPattern(targetW, Math.min(settings.max_reps, targetR + 1), prescribedSetsCount, unit);
   const nextIfHoldLabel = currentTargetLabel;
 
@@ -293,6 +430,20 @@ export function buildLiveProgressionPreview(
       nextIfHoldLabel: currentTargetLabel,
       headline: `Manual tracking (${currentTargetLabel})`,
       explanation: 'Auto-progression is turned off for this exercise.',
+      completedCount,
+      prescribedCount: prescribedSetsCount,
+      evaluation,
+    };
+  }
+
+  if (goal === 'maintenance') {
+    return {
+      status: 'hold',
+      currentTargetLabel,
+      nextIfSuccessLabel: currentTargetLabel,
+      nextIfHoldLabel: currentTargetLabel,
+      headline: `Maintain: ${currentTargetLabel}`,
+      explanation: 'Maintenance / deload mode — keep load and reps controlled to recover cleanly.',
       completedCount,
       prescribedCount: prescribedSetsCount,
       evaluation,

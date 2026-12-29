@@ -539,6 +539,7 @@ export const DashboardPage: React.FC = () => {
       </div>
 
       {/* Performance Insights (100% real data-derived) */}
+      {preferences?.offline_suggestions_enabled !== false && (
       <Card className="p-5 space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
@@ -580,6 +581,7 @@ export const DashboardPage: React.FC = () => {
           </div>
         )}
       </Card>
+      )}
     </div>
   );
 };

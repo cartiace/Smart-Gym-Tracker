@@ -12,9 +12,20 @@ export const signInSchema = z.object({
   password: z.string().min(1, 'Password is required'),
 });
 
+export const TRAINING_GOALS = [
+  'hypertrophy',
+  'strength',
+  'endurance',
+  'plyo',
+  'power',
+  'maintenance',
+  'custom',
+] as const;
+
 export const templateSchema = z.object({
   name: z.string().trim().min(1, 'Split name is required').max(60),
   description: z.string().trim().max(240).optional().default(''),
+  training_goal: z.enum(TRAINING_GOALS).nullable().optional(),
 });
 
 export const workoutDaySchema = z.object({
@@ -36,6 +47,7 @@ export const customExerciseSchema = z.object({
 export const progressionSettingsSchema = z
   .object({
     enabled: z.boolean(),
+    training_goal: z.enum(TRAINING_GOALS).nullable().optional(),
     min_reps: z.coerce.number().int().min(1).max(100),
     max_reps: z.coerce.number().int().min(1).max(100),
     weight_increment_kg: z.coerce.number().positive('Increment must be greater than 0').max(100),
@@ -64,6 +76,12 @@ export const preferencesSchema = z
     sound_enabled: z.boolean(),
     vibration_enabled: z.boolean(),
     theme: z.enum(['dark', 'light', 'system']),
+    default_training_goal: z.enum(TRAINING_GOALS).optional(),
+    offline_suggestions_enabled: z.boolean().optional(),
+    ai_coach_enabled: z.boolean().optional(),
+    ai_provider: z.enum(['gemini', 'openai', 'custom_proxy']).optional(),
+    ai_model: z.string().trim().max(80).optional(),
+    ai_proxy_url: z.string().trim().url('Enter a valid URL').or(z.literal('')).optional(),
   })
   .refine((data) => data.default_max_reps >= data.default_min_reps, {
     message: 'Maximum reps must be greater than or equal to minimum reps',

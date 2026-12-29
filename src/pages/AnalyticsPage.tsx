@@ -6,6 +6,7 @@ import {
   TrendingDown,
   Minus,
   Sparkles,
+  Loader2,
 } from 'lucide-react';
 import { Card, Select, Badge, EmptyState, Button } from '../components/ui/primitives';
 import {
@@ -16,6 +17,13 @@ import {
   WeightProgressionChart,
 } from '../components/analytics/Charts';
 import { useAppStore } from '../store/useAppStore';
+import { useAuthStore } from '../store/useAuthStore';
+import {
+  getAiApiKey,
+  requestAiWorkoutReview,
+  type AiWorkoutReview,
+} from '../lib/ai-coach';
+import { getTrainingGoalPreset } from '../lib/training-goals';
 import {
   computeExerciseSummaries,
   computeMonthlyConsistency,
@@ -25,9 +33,11 @@ import {
 import { formatVolume, formatWeight } from '../lib/utils';
 
 export const AnalyticsPage: React.FC = () => {
+  const currentUser = useAuthStore((s) => s.currentUser);
   const {
     preferences,
     gyms,
+    templates,
     sessions,
     completedExercises,
     completedSets,
@@ -39,6 +49,9 @@ export const AnalyticsPage: React.FC = () => {
   const unit = preferences?.weight_unit ?? 'kg';
   const [range, setRange] = useState<'all' | '30' | '90' | '180'>('all');
   const [gymFilter, setGymFilter] = useState<string>('all');
+  const [aiReview, setAiReview] = useState<AiWorkoutReview | null>(null);
+  const [aiReviewLoading, setAiReviewLoading] = useState(false);
+  const [aiReviewError, setAiReviewError] = useState<string | null>(null);
   const rangeVal: number | 'all' = range === 'all' ? 'all' : Number(range);
 
   const filteredSessions = useMemo(
@@ -140,7 +153,7 @@ export const AnalyticsPage: React.FC = () => {
       </div>
 
       {/* Real Insights */}
-      {insights.length > 0 && (
+      {preferences?.offline_suggestions_enabled !== false && insights.length > 0 && (
         <Card className="p-5 space-y-3">
           <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
             <Sparkles className="h-4.5 w-4.5 text-[var(--accent)]" /> Intelligence Insights
@@ -160,6 +173,138 @@ export const AnalyticsPage: React.FC = () => {
               </div>
             ))}
           </div>
+        </Card>
+      )}
+
+      {/* Optional On-Demand AI Coach Review */}
+      {preferences?.ai_coach_enabled && currentUser && (
+        <Card className="p-5 space-y-3 border-[rgba(56,189,248,0.3)]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
+                <Sparkles className="h-4.5 w-4.5 text-[var(--info)]" /> AI Coach Review
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Analyzes your recent recorded workouts, notes, and active training goal on demand.
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={aiReviewLoading}
+              onClick={async () => {
+                setAiReviewLoading(true);
+                setAiReviewError(null);
+                try {
+                  const activeTemplate =
+                    templates.find((t) => t.id === preferences.active_template_id) ??
+                    templates.find((t) => t.is_active) ??
+                    null;
+                  const goal =
+                    activeTemplate?.training_goal ?? preferences.default_training_goal ?? 'hypertrophy';
+                  const completed = filteredSessions
+                    .filter((s) => s.status === 'completed' && s.workout_type === 'workout')
+                    .sort(
+                      (a, b) =>
+                        new Date(b.completed_at ?? b.started_at).getTime() -
+                        new Date(a.completed_at ?? a.started_at).getTime()
+                    )
+                    .slice(0, 10);
+                  const review = await requestAiWorkoutReview(
+                    {
+                      provider: preferences.ai_provider ?? 'gemini',
+                      model: preferences.ai_model,
+                      apiKey: getAiApiKey(currentUser.id),
+                      proxyUrl: preferences.ai_proxy_url,
+                    },
+                    {
+                      splitName: activeTemplate?.name ?? 'Custom Split',
+                      trainingGoal: goal,
+                      unit,
+                      recentSessionCount: completed.length,
+                      daysCovered: rangeVal === 'all' ? 30 : rangeVal,
+                      recentSessions: completed.map((s) => ({
+                        date: (s.completed_at ?? s.started_at).slice(0, 10),
+                        dayName: s.workout_day_name_snapshot,
+                        durationMinutes: Math.max(1, Math.round(s.duration_seconds / 60)),
+                        totalSets: s.total_sets_completed,
+                        totalVolumeKg: s.total_volume_kg,
+                        notes: s.notes || '',
+                      })),
+                      exerciseHighlights: summaries.slice(0, 10).map((ex) => ({
+                        name: ex.exerciseName,
+                        status: ex.status,
+                        bestWeightKg: ex.bestWeightKg,
+                        weightDeltaKg: ex.weightDeltaKg,
+                        repsDeltaLast: ex.repsDeltaLast,
+                        sessionCount: ex.sessionCount,
+                      })),
+                    }
+                  );
+                  setAiReview(review);
+                } catch (err) {
+                  setAiReviewError(err instanceof Error ? err.message : 'Unable to generate AI review.');
+                } finally {
+                  setAiReviewLoading(false);
+                }
+              }}
+            >
+              {aiReviewLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4 text-[var(--info)]" />
+              )}
+              {aiReviewLoading ? 'Analyzing…' : aiReview ? 'Refresh Review' : 'Generate AI Review'}
+            </Button>
+          </div>
+
+          {aiReviewError && (
+            <div className="rounded-xl bg-[rgba(239,68,68,0.1)] border border-[rgba(239,68,68,0.28)] px-3 py-2 text-xs text-[#f87171]">
+              {aiReviewError}
+            </div>
+          )}
+
+          {aiReview && (
+            <div className="space-y-3 pt-1">
+              <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border)] p-3.5 text-sm text-[var(--text)] leading-relaxed">
+                <Badge variant="info" className="mb-2">
+                  Goal:{' '}
+                  {getTrainingGoalPreset(
+                    templates.find((t) => t.id === preferences.active_template_id)?.training_goal ??
+                      preferences.default_training_goal ??
+                      'hypertrophy'
+                  ).shortLabel}
+                </Badge>
+                <p>{aiReview.summary}</p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                {aiReview.wins.length > 0 && (
+                  <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border)] p-3 space-y-1">
+                    <div className="font-bold text-[var(--accent)]">Wins</div>
+                    <ul className="list-disc list-inside space-y-1 text-[var(--text-muted)]">
+                      {aiReview.wins.map((w, i) => <li key={i}>{w}</li>)}
+                    </ul>
+                  </div>
+                )}
+                {aiReview.focus_areas.length > 0 && (
+                  <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border)] p-3 space-y-1">
+                    <div className="font-bold text-[var(--warning)]">Focus Areas</div>
+                    <ul className="list-disc list-inside space-y-1 text-[var(--text-muted)]">
+                      {aiReview.focus_areas.map((w, i) => <li key={i}>{w}</li>)}
+                    </ul>
+                  </div>
+                )}
+                {aiReview.adjustments.length > 0 && (
+                  <div className="rounded-xl bg-[var(--surface-2)] border border-[var(--border)] p-3 space-y-1">
+                    <div className="font-bold text-[var(--info)]">Suggested Tweaks</div>
+                    <ul className="list-disc list-inside space-y-1 text-[var(--text-muted)]">
+                      {aiReview.adjustments.map((w, i) => <li key={i}>{w}</li>)}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </Card>
       )}
 

@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Sliders, Target } from 'lucide-react';
-import { Modal, Button, Input, Label, Switch, Badge } from '../ui/primitives';
+import { Modal, Button, Input, Label, Select, Switch, Badge } from '../ui/primitives';
 import { useAppStore } from '../../store/useAppStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { overrideExerciseRecommendation, updateProgressionSettings } from '../../db/repository';
 import { displayToKg, kgToDisplay } from '../../lib/utils';
 import { manualOverrideSchema, progressionSettingsSchema } from '../../lib/validation';
 import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../../lib/gym-scope';
+import { TRAINING_GOAL_LIST, TRAINING_GOAL_PRESETS } from '../../lib/training-goals';
+import type { TrainingGoal } from '../../types/domain';
 
 interface ExerciseSettingsModalProps {
   open: boolean;
@@ -45,6 +47,7 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
 
   const [tab, setTab] = useState<'settings' | 'override'>(initialTab);
   const [enabled, setEnabled] = useState(true);
+  const [goalChoice, setGoalChoice] = useState<string>('inherit');
   const [minReps, setMinReps] = useState('8');
   const [maxReps, setMaxReps] = useState('12');
   const [incrementDisplay, setIncrementDisplay] = useState('2.5');
@@ -64,6 +67,7 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
     const maxR = existing?.max_reps ?? prefs?.default_max_reps ?? 12;
     const incKg = existing?.weight_increment_kg ?? prefs?.default_weight_increment_kg ?? 2.5;
     setEnabled(existing?.enabled ?? true);
+    setGoalChoice(existing?.training_goal ?? 'inherit');
     setMinReps(String(minR));
     setMaxReps(String(maxR));
     setIncrementDisplay(String(kgToDisplay(incKg, unit)));
@@ -90,6 +94,7 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
     const startKg = startingWeightDisplay.trim() === '' ? null : displayToKg(Number(startingWeightDisplay), unit);
     const parsed = progressionSettingsSchema.safeParse({
       enabled,
+      training_goal: goalChoice === 'inherit' ? null : (goalChoice as TrainingGoal),
       min_reps: minReps,
       max_reps: maxReps,
       weight_increment_kg: incKg,
@@ -105,6 +110,7 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
       exerciseId,
       {
         enabled: parsed.data.enabled,
+        training_goal: parsed.data.training_goal ?? null,
         min_reps: parsed.data.min_reps,
         max_reps: parsed.data.max_reps,
         weight_increment_kg: parsed.data.weight_increment_kg,
@@ -194,6 +200,36 @@ export const ExerciseSettingsModal: React.FC<ExerciseSettingsModalProps> = ({
                 <div className="text-xs text-[var(--text-muted)]">All sets together double progression</div>
               </div>
               <Switch checked={enabled} onCheckedChange={setEnabled} ariaLabel="Toggle auto-progression" />
+            </div>
+
+            <div>
+              <Label>Training Goal Override</Label>
+              <Select
+                value={goalChoice}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setGoalChoice(val);
+                  if (val !== 'inherit' && val !== 'custom') {
+                    const preset = TRAINING_GOAL_PRESETS[val as TrainingGoal];
+                    setMinReps(String(preset.minReps));
+                    setMaxReps(String(preset.maxReps));
+                    setIncrementDisplay(String(kgToDisplay(preset.weightIncrementKg, unit)));
+                    setDefaultSets(String(preset.defaultSets));
+                  }
+                }}
+              >
+                <option value="inherit">Use Split / Global Default</option>
+                {TRAINING_GOAL_LIST.map((g) => (
+                  <option key={g} value={g}>
+                    {TRAINING_GOAL_PRESETS[g].label}
+                  </option>
+                ))}
+              </Select>
+              {goalChoice !== 'inherit' && (
+                <p className="text-[11px] text-[var(--text-dim)] mt-1">
+                  {TRAINING_GOAL_PRESETS[goalChoice as TrainingGoal].description}
+                </p>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
