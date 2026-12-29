@@ -33,3 +33,8 @@ android/app/src/main/res/xml/config.xml
 *.keystore
 *.apk
 *.aab
+
+# iOS generated / build artifacts
+ios/App/CapApp-SPM/symlinks/
+*.ipa
+*.xcarchive

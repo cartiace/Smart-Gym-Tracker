@@ -11,6 +11,10 @@ const config: CapacitorConfig = {
     backgroundColor: '#0A0B0A',
     allowMixedContent: false,
   },
+  ios: {
+    backgroundColor: '#0A0B0A',
+    contentInset: 'never',
+  },
   plugins: {
     SystemBars: {
       style: 'DARK',

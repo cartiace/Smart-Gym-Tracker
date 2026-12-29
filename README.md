@@ -14,6 +14,7 @@
 - [How Training Splits & Flexible Rest Days Work](#how-training-splits--flexible-rest-days-work)
 - [How to Use the App (Step-by-Step)](#how-to-use-the-app-step-by-step)
 - [Installing on Android (APK)](#installing-on-android-apk)
+- [Building & Installing on iOS (GitHub Actions)](#building--installing-on-ios-github-actions)
 - [Data Backup, Restore & Excel Spreadsheet Export](#data-backup-restore--excel-spreadsheet-export)
 - [Privacy, Offline Mode & Multi-Account Support](#privacy-offline-mode--multi-account-support)
 - [Optional Supabase Cloud Sync](#optional-supabase-cloud-sync)
@@ -192,6 +193,26 @@ SMART GYM uses the **All Sets Together** double-progression method (`src/lib/pro
 4. Launch **SMART GYM** from your home screen or app drawer.
 
 **Updating to a newer APK:** Install the new APK directly over the existing version (`com.smartgym.tracker`) — Android upgrades it in place and preserves all saved splits, workouts, and progression history.
+
+---
+
+## Building & Installing on iOS (GitHub Actions)
+
+SMART GYM includes a ready-to-run Capacitor 9 iOS project (`ios/`, pure Swift Package Manager) and a free macOS CI workflow ([`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml)) that builds an **unsigned `.ipa`** automatically on GitHub's `macos-latest` runners.
+
+### 1. Trigger a Build
+- **Manual run:** Open the **Actions** tab on GitHub → select **`Build iOS App (Unsigned IPA)`** → click **`Run workflow`**.
+- **Automatic on releases:** Pushing any version tag (`v*`) automatically builds `SMART-GYM-iOS-unsigned.ipa` and attaches it to that GitHub Release.
+
+### 2. Download the `.ipa`
+- From the completed workflow run, download the **`SMART-GYM-iOS-unsigned`** artifact (unzip to get `SMART-GYM-iOS-unsigned.ipa`), or download it directly from a tagged Release.
+
+### 3. Install on an iPhone
+Because Apple requires code signing for every iOS device:
+- **Free Apple ID (no Mac required):** Sideload `SMART-GYM-iOS-unsigned.ipa` from Windows/Mac using **Sideloadly** or **AltStore** (free Apple IDs expire every **7 days** and re-sign automatically with AltServer / manually with Sideloadly).
+- **Paid Apple Developer Program (\$99/year):** Re-sign and upload via Xcode / TestFlight (or add signing secrets to GitHub Actions).
+
+> **Note:** On iOS WebKit, `navigator.vibrate` is not supported in browser/WebView — rest timer chimes work when unmuted.
 
 ---
 

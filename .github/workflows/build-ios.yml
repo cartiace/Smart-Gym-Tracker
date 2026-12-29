@@ -1,0 +1,91 @@
+name: Build iOS App (Unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & run tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build web app & sync Capacitor iOS
+        run: |
+          npm run build
+          npx cap sync ios
+
+      - name: Inspect Xcode environment
+        run: |
+          xcodebuild -version
+          ls -la ios/App
+          xcodebuild -list -project ios/App/App.xcodeproj
+
+      - name: Build unsigned Release app for iOS device
+        run: |
+          set -o pipefail
+          rm -rf build/ios Payload SMART-GYM-iOS-unsigned.ipa
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/ios/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built App.app not found at $APP_PATH"
+            find build/ios -maxdepth 5 -name "*.app" || true
+            exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -y SMART-GYM-iOS-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh SMART-GYM-iOS-unsigned.ipa
+
+      - name: Upload IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMART-GYM-iOS-unsigned
+          path: SMART-GYM-iOS-unsigned.ipa
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SMART-GYM-iOS-unsigned.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
