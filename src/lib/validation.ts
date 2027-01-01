@@ -82,6 +82,11 @@ export const preferencesSchema = z
     ai_provider: z.enum(['gemini', 'openai', 'custom_proxy']).optional(),
     ai_model: z.string().trim().max(80).optional(),
     ai_proxy_url: z.string().trim().url('Enter a valid URL').or(z.literal('')).optional(),
+    default_rest_weekdays: z.array(z.number().int().min(0).max(6)).max(6).optional(),
+    ranks_enabled: z.boolean().optional(),
+    bodyweight_sex: z.enum(['male', 'female', 'unisex']).optional(),
+    bodyweight_kg: z.coerce.number().min(20).max(400).nullable().optional(),
+    bodyweight_log: z.array(z.any()).optional(),
   })
   .refine((data) => data.default_max_reps >= data.default_min_reps, {
     message: 'Maximum reps must be greater than or equal to minimum reps',

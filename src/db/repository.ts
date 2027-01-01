@@ -66,6 +66,11 @@ const DEFAULT_PREFS_VALUES = {
   ai_provider: 'gemini' as const,
   ai_model: 'gemini-2.5-flash',
   ai_proxy_url: '',
+  default_rest_weekdays: [] as number[],
+  ranks_enabled: true,
+  bodyweight_sex: 'male' as const,
+  bodyweight_kg: null as number | null,
+  bodyweight_log: [] as Array<{ id: string; weight_kg: number; recorded_at: string; notes?: string }>,
 };
 
 // ---------------- AUTH & PROFILES ----------------
@@ -1332,9 +1337,10 @@ export async function logRestDayComplete(
 export async function logUnscheduledRestDay(
   userId: string,
   templateNameSnapshot = 'Recovery',
-  notes = ''
+  notes = '',
+  targetDateIso?: string
 ): Promise<WorkoutSession> {
-  const ts = nowIso();
+  const ts = targetDateIso || nowIso();
   const [prefs, defaultGym] = await Promise.all([ensureUserPreferences(userId), ensureDefaultGym(userId)]);
   const gymObj = (prefs.active_gym_id ? await db.gyms.get(prefs.active_gym_id) : null) ?? defaultGym;
   const session: WorkoutSession = {
@@ -1358,10 +1364,142 @@ export async function logUnscheduledRestDay(
     total_reps_completed: 0,
     total_exercises: 0,
     notes: notes.trim() || 'Flexible rest & recovery day.',
-    updated_at: ts,
+    updated_at: nowIso(),
   };
   await db.workout_sessions.put(session);
   return session;
+}
+
+export async function logBodyweightEntry(
+  userId: string,
+  weightKg: number,
+  notes = ''
+): Promise<UserPreferences> {
+  const prefs = await ensureUserPreferences(userId);
+  const ts = nowIso();
+  const cleanWeight = roundWeight(Math.max(20, Math.min(400, weightKg)));
+  const entry = {
+    id: createId(),
+    weight_kg: cleanWeight,
+    recorded_at: ts,
+    ...(notes.trim() ? { notes: notes.trim() } : {}),
+  };
+  const nextLog = [entry, ...(prefs.bodyweight_log ?? [])].slice(0, 500);
+  const updated: UserPreferences = {
+    ...prefs,
+    bodyweight_kg: cleanWeight,
+    bodyweight_log: nextLog,
+    updated_at: ts,
+  };
+  await db.user_preferences.put(updated);
+  return updated;
+}
+
+export async function deleteBodyweightEntry(
+  userId: string,
+  entryId: string
+): Promise<UserPreferences> {
+  const prefs = await ensureUserPreferences(userId);
+  const nextLog = (prefs.bodyweight_log ?? [])
+    .filter((e) => e.id !== entryId)
+    .sort((a, b) => new Date(b.recorded_at).getTime() - new Date(a.recorded_at).getTime());
+  const updated: UserPreferences = {
+    ...prefs,
+    bodyweight_kg: nextLog[0]?.weight_kg ?? null,
+    bodyweight_log: nextLog,
+    updated_at: nowIso(),
+  };
+  await db.user_preferences.put(updated);
+  return updated;
+}
+
+export async function applyWarmupSetsToActiveExercise(
+  userId: string,
+  completedExerciseId: string,
+  warmups: Array<{ weight_kg: number; reps: number }>
+): Promise<void> {
+  if (warmups.length === 0) return;
+  const ce = await db.completed_exercises.get(completedExerciseId);
+  if (!ce || ce.user_id !== userId) return;
+  const session = await db.workout_sessions.get(ce.session_id);
+  if (!session || session.status === 'completed') return;
+  const ts = nowIso();
+
+  await db.transaction('rw', db.completed_sets, async () => {
+    const allSets = await db.completed_sets
+      .where('completed_exercise_id')
+      .equals(completedExerciseId)
+      .toArray();
+    const oldWarmups = allSets.filter((s) => s.is_warmup);
+    const workingSets = allSets
+      .filter((s) => !s.is_warmup)
+      .sort((a, b) => a.set_number - b.set_number);
+
+    if (oldWarmups.length > 0) {
+      await db.completed_sets.bulkDelete(oldWarmups.map((s) => s.id));
+    }
+
+    const newWarmups: CompletedSet[] = warmups.map((w, idx) => ({
+      id: createId(),
+      user_id: userId,
+      session_id: session.id,
+      completed_exercise_id: completedExerciseId,
+      exercise_id: ce.exercise_id,
+      set_number: idx + 1,
+      weight_kg: roundWeight(Math.max(0, w.weight_kg)),
+      reps: Math.max(1, Math.floor(w.reps)),
+      is_completed: false,
+      is_skipped: false,
+      is_warmup: true,
+      effort: null,
+      completed_at: null,
+      notes: 'Warm-up',
+      created_at: ts,
+      updated_at: ts,
+    }));
+
+    const renumberedWorking = workingSets.map((s, idx) => ({
+      ...s,
+      set_number: newWarmups.length + idx + 1,
+      updated_at: ts,
+    }));
+
+    await db.completed_sets.bulkPut([...newWarmups, ...renumberedWorking]);
+  });
+}
+
+export async function clearWarmupSetsFromActiveExercise(
+  userId: string,
+  completedExerciseId: string
+): Promise<void> {
+  const ce = await db.completed_exercises.get(completedExerciseId);
+  if (!ce || ce.user_id !== userId) return;
+  const session = await db.workout_sessions.get(ce.session_id);
+  if (!session || session.status === 'completed') return;
+  const ts = nowIso();
+
+  await db.transaction('rw', db.completed_sets, async () => {
+    const allSets = await db.completed_sets
+      .where('completed_exercise_id')
+      .equals(completedExerciseId)
+      .toArray();
+    const warmups = allSets.filter((s) => s.is_warmup);
+    const workingSets = allSets
+      .filter((s) => !s.is_warmup)
+      .sort((a, b) => a.set_number - b.set_number);
+
+    if (warmups.length > 0) {
+      await db.completed_sets.bulkDelete(warmups.map((s) => s.id));
+    }
+    const renumbered = workingSets.map((s, idx) => ({
+      ...s,
+      set_number: idx + 1,
+      updated_at: ts,
+    }));
+    if (renumbered.length > 0) {
+      await db.completed_sets.bulkPut(renumbered);
+    }
+  });
 }
 
 export async function addExerciseToActiveSession(

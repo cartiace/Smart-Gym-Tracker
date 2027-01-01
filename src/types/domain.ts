@@ -14,6 +14,14 @@ export type TrainingGoal =
   | 'custom';
 export type SetEffort = 'easy' | 'good' | 'hard' | 'max';
 export type AiProvider = 'gemini' | 'openai' | 'custom_proxy';
+export type ReferenceSex = 'male' | 'female' | 'unisex';
+
+export interface BodyweightEntry {
+  id: string;
+  weight_kg: number;
+  recorded_at: string;
+  notes?: string;
+}
 export type ProgressionOutcome =
   | 'rep_increase'
   | 'weight_increase'
@@ -100,6 +108,13 @@ export interface UserPreferences {
   ai_provider?: AiProvider;
   ai_model?: string;
   ai_proxy_url?: string;
+  /** Default rest weekdays: 0=Sun, 1=Mon, ..., 6=Sat (e.g., [6, 0] for Sat & Sun) */
+  default_rest_weekdays?: number[];
+  /** Strength Rank & Bodyweight Tracker */
+  ranks_enabled?: boolean;
+  bodyweight_sex?: ReferenceSex;
+  bodyweight_kg?: number | null;
+  bodyweight_log?: BodyweightEntry[];
   updated_at: string;
 }
 

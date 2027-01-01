@@ -23,7 +23,9 @@ import {
   addExerciseToActiveSession,
   addSetToActiveExercise,
   applyAiSuggestionToActiveExercise,
+  applyWarmupSetsToActiveExercise,
   cancelActiveSession,
+  clearWarmupSetsFromActiveExercise,
   completeWorkoutSession,
   makeSwappedExercisePermanent,
   removeExerciseFromActiveSession,
@@ -45,6 +47,7 @@ import {
 import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../lib/gym-scope';
 import { detectExercisePlateau } from '../lib/progression-engine';
 import { resolveEffectiveTrainingGoal } from '../lib/training-goals';
+import { generateWarmupSets } from '../lib/warmup-generator';
 import { formatDuration } from '../lib/utils';
 import type { CompletedExercise, CompletedSet, Exercise } from '../types/domain';
 
@@ -476,7 +479,7 @@ export const ActiveWorkoutPage: React.FC = () => {
                   onUpdateSet={async (setId, patch) => {
                     if (!currentUser) return;
                     const updated = await updateActiveSet(currentUser.id, setId, patch);
-                    if (updated?.is_completed && patch.is_completed && preferences?.auto_start_rest_timer) {
+                    if (updated?.is_completed && !updated.is_warmup && patch.is_completed && preferences?.auto_start_rest_timer) {
                       restTimer.start(preferences.default_rest_seconds);
                     }
                     await refresh();
@@ -485,6 +488,30 @@ export const ActiveWorkoutPage: React.FC = () => {
                     if (!currentUser) return;
                     await addSetToActiveExercise(currentUser.id, ceId, true);
                     await refresh();
+                  }}
+                  onGenerateWarmups={async (ceId, workingWeightKg) => {
+                    if (!currentUser) return;
+                    const warmups = generateWarmupSets(workingWeightKg, ce.equipment_type_snapshot, unit);
+                    if (warmups.length === 0) {
+                      toast({
+                        title: 'Enter a working weight first',
+                        description: 'Set your working weight above 0 to generate warm-up ramp sets.',
+                      });
+                      return;
+                    }
+                    await applyWarmupSetsToActiveExercise(currentUser.id, ceId, warmups);
+                    await refresh();
+                    toast({
+                      title: `${warmups.length} warm-up set${warmups.length === 1 ? '' : 's'} added`,
+                      description: 'Warm-ups are marked W and excluded from progression & PRs.',
+                      variant: 'success',
+                    });
+                  }}
+                  onClearWarmups={async (ceId) => {
+                    if (!currentUser) return;
+                    await clearWarmupSetsFromActiveExercise(currentUser.id, ceId);
+                    await refresh();
+                    toast({ title: 'Warm-up sets cleared' });
                   }}
                   onRemoveSet={async (setId) => {
                     if (!currentUser) return;

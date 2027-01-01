@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Clock, Calendar, ArrowLeftRight, Moon, Dumbbell, History as HistoryIcon, Trash2, MapPin, Edit3 } from 'lucide-react';
+import { Search, Clock, Calendar, ArrowLeftRight, Moon, Dumbbell, History as HistoryIcon, Trash2, MapPin, Edit3, List } from 'lucide-react';
 import { Card, Input, Select, Badge, Modal, Button, EmptyState, ConfirmDialog } from '../components/ui/primitives';
 import { EditWorkoutModal } from '../components/workout/EditWorkoutModal';
+import { WorkoutCalendar } from '../components/analytics/WorkoutCalendar';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
-import { deleteWorkoutSession, hydrateSession } from '../db/repository';
+import { deleteWorkoutSession, hydrateSession, logUnscheduledRestDay, startWorkoutSession } from '../db/repository';
 import type { HydratedWorkoutSession, WorkoutSession } from '../types/domain';
 import {
   formatDateTime,
@@ -18,6 +19,8 @@ export const HistoryPage: React.FC = () => {
   const {
     sessions,
     gyms,
+    templates,
+    days,
     completedExercises,
     completedSets,
     preferences,
@@ -28,6 +31,7 @@ export const HistoryPage: React.FC = () => {
   } = useAppStore();
 
   const unit = preferences?.weight_unit ?? 'kg';
+  const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
   const [query, setQuery] = useState('');
   const [gymFilter, setGymFilter] = useState('All');
   const [blockFilter, setBlockFilter] = useState('All');
@@ -110,12 +114,92 @@ export const HistoryPage: React.FC = () => {
           </p>
         </div>
 
-        {compareIds.length === 2 && (
-          <Button size="sm" onClick={() => setCompareOpen(true)}>
-            <ArrowLeftRight className="h-4 w-4" /> Compare Selected (2)
-          </Button>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex p-1 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+            <button
+              type="button"
+              onClick={() => setViewMode('list')}
+              className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'list' ? 'bg-[var(--accent)] text-[var(--accent-text)]' : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" /> List
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('calendar')}
+              className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'calendar' ? 'bg-[var(--accent)] text-[var(--accent-text)]' : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              <Calendar className="h-3.5 w-3.5" /> Calendar
+            </button>
+          </div>
+
+          {viewMode === 'list' && compareIds.length === 2 && (
+            <Button size="sm" onClick={() => setCompareOpen(true)}>
+              <ArrowLeftRight className="h-4 w-4" /> Compare Selected (2)
+            </Button>
+          )}
+        </div>
       </div>
+
+      {viewMode === 'calendar' ? (
+        <WorkoutCalendar
+          sessions={sessions}
+          activeTemplate={
+            templates.find((t) => t.id === preferences?.active_template_id) ??
+            templates.find((t) => t.is_active) ??
+            templates[0] ??
+            null
+          }
+          templateDays={days.filter(
+            (d) =>
+              d.template_id ===
+              (templates.find((t) => t.id === preferences?.active_template_id) ??
+                templates.find((t) => t.is_active) ??
+                templates[0])?.id
+          )}
+          defaultRestWeekdays={preferences?.default_rest_weekdays ?? []}
+          unit={unit}
+          onOpenSession={(sessionId) => navigate('history', { sessionId })}
+          onLogRestForDate={async (isoDate) => {
+            if (!currentUser) return;
+            await logUnscheduledRestDay(currentUser.id, 'Recovery', 'Marked rest day from calendar.', isoDate);
+            await refresh();
+            toast({ title: 'Rest day logged', variant: 'success' });
+          }}
+          onDeleteRestSession={async (session) => {
+            if (!currentUser) return;
+            await deleteWorkoutSession(currentUser.id, session.id);
+            await refresh();
+            toast({ title: 'Rest day removed' });
+          }}
+          onStartWorkoutToday={async () => {
+            if (!currentUser) return;
+            const activeTpl =
+              templates.find((t) => t.id === preferences?.active_template_id) ??
+              templates.find((t) => t.is_active) ??
+              templates[0] ??
+              null;
+            const tplDays = activeTpl
+              ? days.filter((d) => d.template_id === activeTpl.id).sort((a, b) => a.order_index - b.order_index)
+              : [];
+            const nextDay =
+              tplDays.find((d) => d.id === activeTpl?.cycle_cursor_day_id) ?? tplDays[0] ?? null;
+            await startWorkoutSession(currentUser.id, {
+              templateId: activeTpl?.id ?? null,
+              workoutDayId: nextDay?.day_type === 'workout' ? nextDay.id : null,
+              customName: nextDay?.day_type === 'workout' ? nextDay.name : 'Quick Workout',
+              gymId: preferences?.active_gym_id ?? null,
+            });
+            await refresh();
+            navigate('active-workout');
+          }}
+          onExportSuccess={(msg) => toast({ title: 'Calendar exported', description: msg, variant: 'success' })}
+        />
+      ) : (
+        <>
 
       {/* Search & Filters */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_auto_auto_auto] gap-2.5">
@@ -273,6 +357,8 @@ export const HistoryPage: React.FC = () => {
             );
           })}
         </div>
+      )}
+        </>
       )}
 
       {/* Session Detail Modal */}

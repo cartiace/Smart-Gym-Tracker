@@ -20,6 +20,9 @@ import { useAuthStore } from '../store/useAuthStore';
 import { resolveCycleState } from '../lib/cycle-engine';
 import { resolveProgressionGymKey } from '../lib/gym-scope';
 import { computeWeeklyStats, computeWorkoutStreak, generateSmartInsights } from '../lib/analytics-engine';
+import { toLocalDateKey } from '../lib/calendar-ics';
+import { computeOverallStrengthRanks } from '../lib/strength-ranks';
+import { RankBadge } from '../components/analytics/RankBadge';
 import { logRestDayComplete, logUnscheduledRestDay, setActiveGym, startWorkoutSession } from '../db/repository';
 import {
   formatDurationHuman,
@@ -90,7 +93,33 @@ export const DashboardPage: React.FC = () => {
   }, [todayBlock, workoutExercises, exercises, progressionSettings, activeGym?.id]);
 
   const weekly = useMemo(() => computeWeeklyStats(sessions), [sessions]);
-  const streak = useMemo(() => computeWorkoutStreak(sessions), [sessions]);
+  const defaultRestWeekdays = preferences?.default_rest_weekdays ?? [];
+  const streak = useMemo(
+    () => computeWorkoutStreak(sessions, defaultRestWeekdays),
+    [sessions, defaultRestWeekdays]
+  );
+  const todayKey = toLocalDateKey(new Date());
+  const isTodayDefaultRest = defaultRestWeekdays.includes(new Date().getDay());
+  const hasCompletedWorkoutToday = sessions.some(
+    (s) =>
+      s.status === 'completed' &&
+      s.workout_type === 'workout' &&
+      s.completed_at &&
+      toLocalDateKey(new Date(s.completed_at)) === todayKey
+  );
+  const overallRank = useMemo(
+    () =>
+      preferences?.ranks_enabled === false
+        ? null
+        : computeOverallStrengthRanks({
+            sessions,
+            completedExercises,
+            completedSets,
+            bodyweightKg: preferences?.bodyweight_kg,
+            sex: preferences?.bodyweight_sex ?? 'male',
+          }),
+    [preferences?.ranks_enabled, preferences?.bodyweight_kg, preferences?.bodyweight_sex, sessions, completedExercises, completedSets]
+  );
   const recentWorkouts = useMemo(
     () => sessions.filter((s) => s.status === 'completed').slice(0, 4),
     [sessions]
@@ -194,6 +223,19 @@ export const DashboardPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap shrink-0">
+          {overallRank && (
+            <button
+              type="button"
+              onClick={() => navigate('analytics')}
+              className="h-9 pl-1.5 pr-3 rounded-xl bg-[var(--surface)] border border-[var(--border-strong)] hover:border-[var(--accent)] inline-flex items-center gap-2 cursor-pointer transition-colors"
+              title="View Strength Ranks & Badges"
+            >
+              <RankBadge tier={overallRank.overallTier} size="sm" className="!w-6 !h-6 [&>svg]:w-6 [&>svg]:h-6" />
+              <span className="text-xs font-bold" style={{ color: overallRank.overallTier.accentHex }}>
+                {overallRank.overallTier.name}
+              </span>
+            </button>
+          )}
           {gyms.length > 1 && activeGym && (
             <div className="min-w-[140px]">
               <Select
@@ -290,6 +332,36 @@ export const DashboardPage: React.FC = () => {
               </Button>
               <Button variant="secondary" onClick={handleStartQuickWorkout}>
                 Train Anyway
+              </Button>
+            </div>
+          </div>
+        </Card>
+      ) : !activeSession && isTodayDefaultRest && !hasCompletedWorkoutToday ? (
+        <Card className="p-5 sm:p-6 bg-gradient-to-br from-[#11191d] via-[var(--surface)] to-[var(--surface)] border-[rgba(56,189,248,0.25)]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant="info">
+                  <Moon className="h-3 w-3" /> Default Rest Day
+                </Badge>
+                <span className="text-xs text-[var(--text-muted)]">
+                  {new Date().toLocaleDateString(undefined, { weekday: 'long' })} • Streak protected
+                </span>
+              </div>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[var(--text)]">
+                Scheduled Recovery
+              </h2>
+              <p className="text-sm text-[var(--text-muted)] max-w-lg">
+                This weekday is set as a default rest day, so your streak stays safe automatically. Making up a missed session? Train anyway and today will count as a bonus workout.
+                {' '}Queued block: <strong className="text-[var(--text)]">{todayBlock.name}</strong>.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5 shrink-0">
+              <Button onClick={handleStartToday}>
+                <Play className="h-4.5 w-4.5 fill-current" /> Train Anyway (Count Today)
+              </Button>
+              <Button variant="secondary" onClick={handleLogUnscheduledRest}>
+                <Moon className="h-4 w-4 text-[#38bdf8]" /> Log Rest Day
               </Button>
             </div>
           </div>

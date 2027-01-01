@@ -20,16 +20,22 @@ import {
   Sparkles,
   KeyRound,
   Cpu,
+  Calendar,
+  CalendarPlus,
+  Award,
+  Scale,
 } from 'lucide-react';
 import { Card, Button, Input, Label, Select, Switch, Badge, ConfirmDialog } from '../components/ui/primitives';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
 import {
   createGym,
+  deleteBodyweightEntry,
   deleteGym,
   exportUserBackup,
   exportUserSpreadsheet,
   exportWorkoutHistoryCsv,
+  logBodyweightEntry,
   pullBackupFromSupabase,
   pushBackupToSupabase,
   restoreUserBackup,
@@ -38,11 +44,12 @@ import {
   updateUserPreferences,
 } from '../db/repository';
 import { clearAiApiKey, DEFAULT_AI_MODELS, getAiApiKey, setAiApiKey } from '../lib/ai-coach';
+import { generateWorkoutCalendarIcs, toLocalDateKey, WEEKDAY_LABELS } from '../lib/calendar-ics';
 import { TRAINING_GOAL_LIST, TRAINING_GOAL_PRESETS } from '../lib/training-goals';
-import { displayToKg, kgToDisplay } from '../lib/utils';
+import { displayToKg, formatShortDate, formatWeight, kgToDisplay } from '../lib/utils';
 import { saveOrShareBinaryFile, saveOrShareTextFile } from '../lib/export-file';
 import { preferencesSchema } from '../lib/validation';
-import type { AiProvider, ThemeMode, TrainingGoal, WeightUnit } from '../types/domain';
+import type { AiProvider, ReferenceSex, ThemeMode, TrainingGoal, WeightUnit } from '../types/domain';
 
 export const ProfilePage: React.FC = () => {
   const {
@@ -54,7 +61,7 @@ export const ProfilePage: React.FC = () => {
     signOut,
     renameCurrentUser,
   } = useAuthStore();
-  const { preferences, gyms, refresh, resetForSignOut, toast } = useAppStore();
+  const { preferences, gyms, sessions, templates, days, refresh, resetForSignOut, toast } = useAppStore();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const unit: WeightUnit = preferences?.weight_unit ?? 'kg';
@@ -75,6 +82,7 @@ export const ProfilePage: React.FC = () => {
   const [aiModel, setAiModel] = useState(preferences?.ai_model ?? DEFAULT_AI_MODELS[preferences?.ai_provider ?? 'gemini']);
   const [aiProxyUrl, setAiProxyUrl] = useState(preferences?.ai_proxy_url ?? '');
   const [aiKeyDraft, setAiKeyDraft] = useState(() => (currentUser ? getAiApiKey(currentUser.id) : ''));
+  const [bwInput, setBwInput] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [exportingSheet, setExportingSheet] = useState(false);
 
@@ -120,6 +128,9 @@ export const ProfilePage: React.FC = () => {
     ai_provider: AiProvider;
     ai_model: string;
     ai_proxy_url: string;
+    default_rest_weekdays: number[];
+    ranks_enabled: boolean;
+    bodyweight_sex: ReferenceSex;
   }>) => {
     const nextUnit = patch?.weight_unit ?? unit;
     const incKg = displayToKg(Number(incDisplay), unit);
@@ -140,6 +151,9 @@ export const ProfilePage: React.FC = () => {
       ai_provider: patch?.ai_provider ?? aiProvider,
       ai_model: patch?.ai_model ?? aiModel,
       ai_proxy_url: patch?.ai_proxy_url ?? aiProxyUrl,
+      default_rest_weekdays: patch?.default_rest_weekdays ?? (preferences.default_rest_weekdays ?? []),
+      ranks_enabled: patch?.ranks_enabled ?? (preferences.ranks_enabled !== false),
+      bodyweight_sex: patch?.bodyweight_sex ?? (preferences.bodyweight_sex ?? 'male'),
     });
 
     if (!parsed.success) {
@@ -502,6 +516,187 @@ export const ProfilePage: React.FC = () => {
             </div>
           </div>
         </div>
+      </Card>
+
+      {/* Schedule & Default Rest Days */}
+      <Card className="p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
+            <Calendar className="h-4.5 w-4.5 text-[var(--accent)]" /> Schedule &amp; Default Rest Days
+          </h2>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={async () => {
+              const activeTpl =
+                templates.find((t) => t.id === preferences.active_template_id) ??
+                templates.find((t) => t.is_active) ??
+                templates[0] ??
+                null;
+              const tplDays = activeTpl
+                ? days.filter((d) => d.template_id === activeTpl.id)
+                : [];
+              const ics = generateWorkoutCalendarIcs({
+                sessions,
+                activeTemplate: activeTpl,
+                templateDays: tplDays,
+                defaultRestWeekdays: preferences.default_rest_weekdays ?? [],
+                unit,
+              });
+              const filename = `smart-gym-calendar-${toLocalDateKey(new Date())}.ics`;
+              const res = await saveOrShareTextFile({
+                filename,
+                content: ics,
+                mimeType: 'text/calendar;charset=utf-8',
+                title: 'Export SMART GYM Calendar (.ics)',
+              });
+              if (res !== 'cancelled') {
+                toast({
+                  title: 'Calendar exported',
+                  description: 'Import into Google Calendar, Apple Calendar, or Outlook.',
+                  variant: 'success',
+                });
+              }
+            }}
+          >
+            <CalendarPlus className="h-4 w-4" /> Export .ics
+          </Button>
+        </div>
+
+        <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+          Tap the weekdays you normally take off (e.g., <strong>Sat</strong> &amp; <strong>Sun</strong>). They won’t break your streak and show as scheduled rest days on your Dashboard &amp; Calendar. If you lift on a default rest day, tap <strong>Train Anyway (Count Today)</strong> and it still counts!
+        </p>
+
+        <div className="grid grid-cols-7 gap-1.5">
+          {WEEKDAY_LABELS.map((w) => {
+            const current = preferences.default_rest_weekdays ?? [];
+            const isRest = current.includes(w.idx);
+            return (
+              <button
+                key={w.idx}
+                type="button"
+                onClick={() => {
+                  const next = isRest
+                    ? current.filter((d) => d !== w.idx)
+                    : [...current, w.idx];
+                  void handleSavePrefs({ default_rest_weekdays: next });
+                }}
+                className={`h-11 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                  isRest
+                    ? 'bg-[rgba(56,189,248,0.18)] text-[#38bdf8] border-[rgba(56,189,248,0.45)]'
+                    : 'bg-[var(--surface-2)] text-[var(--text-muted)] border-[var(--border)] hover:text-[var(--text)]'
+                }`}
+              >
+                {w.short}
+              </button>
+            );
+          })}
+        </div>
+        <div className="text-[11px] text-[var(--text-dim)]">
+          {(preferences.default_rest_weekdays ?? []).length === 0
+            ? 'No default rest days selected (legacy 2-day gap bridge active).'
+            : `Default rest days: ${WEEKDAY_LABELS.filter((w) => (preferences.default_rest_weekdays ?? []).includes(w.idx)).map((w) => w.long).join(', ')}.`}
+        </div>
+      </Card>
+
+      {/* Strength Ranks & Bodyweight Tracker */}
+      <Card className="p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
+            <Award className="h-4.5 w-4.5 text-[var(--accent)]" /> Strength Ranks &amp; Bodyweight
+          </h2>
+          <Switch
+            checked={preferences.ranks_enabled !== false}
+            onCheckedChange={(val) => handleSavePrefs({ ranks_enabled: val })}
+            ariaLabel="Toggle Strength Ranks"
+          />
+        </div>
+
+        <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+          Compares your estimated 1RM on standardized free-weight &amp; bodyweight lifts against trained lifters at your bodyweight across 8 crest badges (<strong>Iron I → Mythic Atlas</strong>).
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <Label>Reference Category</Label>
+            <Select
+              value={preferences.bodyweight_sex ?? 'male'}
+              onChange={(e) => handleSavePrefs({ bodyweight_sex: e.target.value as ReferenceSex })}
+            >
+              <option value="male">Male Lifter Standards</option>
+              <option value="female">Female Lifter Standards</option>
+              <option value="unisex">Blended / General</option>
+            </Select>
+          </div>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const val = Number(bwInput);
+              if (!Number.isFinite(val) || val <= 0) return;
+              const kg = displayToKg(val, unit);
+              if (kg < 20 || kg > 400) {
+                toast({ title: 'Enter a valid bodyweight', variant: 'error' });
+                return;
+              }
+              await logBodyweightEntry(currentUser.id, kg);
+              setBwInput('');
+              await refresh();
+              toast({ title: 'Bodyweight logged', description: formatWeight(kg, unit), variant: 'success' });
+            }}
+          >
+            <Label className="flex items-center gap-1">
+              <Scale className="h-3.5 w-3.5 text-[var(--accent)]" /> Log Bodyweight ({unit})
+            </Label>
+            <div className="flex gap-2">
+              <Input
+                type="number"
+                inputMode="decimal"
+                step="0.1"
+                value={bwInput}
+                onChange={(e) => setBwInput(e.target.value)}
+                placeholder={
+                  preferences.bodyweight_kg
+                    ? String(kgToDisplay(preferences.bodyweight_kg, unit))
+                    : unit === 'kg'
+                    ? 'e.g., 75'
+                    : 'e.g., 165'
+                }
+                className="tabular-nums flex-1"
+              />
+              <Button type="submit" variant="secondary">Log</Button>
+            </div>
+          </form>
+        </div>
+
+        {(preferences.bodyweight_log ?? []).length > 0 && (
+          <div className="space-y-1.5 pt-2 border-t border-[var(--border)]">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-dim)]">
+              Recent Weigh-Ins (Current: {preferences.bodyweight_kg ? formatWeight(preferences.bodyweight_kg, unit) : '—'})
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {(preferences.bodyweight_log ?? []).slice(0, 6).map((entry) => (
+                <div
+                  key={entry.id}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-xs tabular-nums"
+                >
+                  <strong className="text-[var(--text)]">{formatWeight(entry.weight_kg, unit)}</strong>
+                  <span className="text-[var(--text-dim)]">{formatShortDate(entry.recorded_at)}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteBodyweightEntry(currentUser.id, entry.id);
+                      await refresh();
+                    }}
+                    aria-label="Delete weigh-in"
+                    className="text-[var(--text-dim)] hover:text-[#f87171] cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </Card>
 
       {/* Coaching & AI Suggestions */}

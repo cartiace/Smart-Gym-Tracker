@@ -16,6 +16,8 @@ import {
   WeeklyVolumeChart,
   WeightProgressionChart,
 } from '../components/analytics/Charts';
+import { RanksShowcaseCard } from '../components/analytics/RanksShowcaseCard';
+import { computeOverallStrengthRanks } from '../lib/strength-ranks';
 import { useAppStore } from '../store/useAppStore';
 import { useAuthStore } from '../store/useAuthStore';
 import {
@@ -76,6 +78,19 @@ export const AnalyticsPage: React.FC = () => {
   const weeklySeries = useMemo(() => computeWeeklyVolumeSeries(filteredSessions, 8), [filteredSessions]);
   const consistency = useMemo(() => computeMonthlyConsistency(filteredSessions, 6), [filteredSessions]);
   const insights = useMemo(() => generateSmartInsights(bundle, unit), [bundle, unit]);
+  const overallRank = useMemo(
+    () =>
+      preferences?.ranks_enabled === false
+        ? null
+        : computeOverallStrengthRanks({
+            sessions,
+            completedExercises,
+            completedSets,
+            bodyweightKg: preferences?.bodyweight_kg,
+            sex: preferences?.bodyweight_sex ?? 'male',
+          }),
+    [preferences?.ranks_enabled, preferences?.bodyweight_kg, preferences?.bodyweight_sex, sessions, completedExercises, completedSets]
+  );
 
   const [selectedExId, setSelectedExId] = useState<string>('');
   const activeSummary =
@@ -151,6 +166,17 @@ export const AnalyticsPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Strength Ranks & Badges */}
+      {preferences?.ranks_enabled !== false && (
+        <RanksShowcaseCard
+          summary={overallRank}
+          bodyweightKg={preferences?.bodyweight_kg}
+          unit={unit}
+          onConfigureBodyweight={() => navigate('profile')}
+          onOpenExercise={(exerciseId) => navigate('exercise-detail', { exerciseId })}
+        />
+      )}
 
       {/* Real Insights */}
       {preferences?.offline_suggestions_enabled !== false && insights.length > 0 && (

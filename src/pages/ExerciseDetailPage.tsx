@@ -3,9 +3,11 @@ import { ArrowLeft, Sliders, Trophy, TrendingUp, History as HistoryIcon, Target 
 import { Card, Button, Badge, EmptyState, Select } from '../components/ui/primitives';
 import { ExerciseSettingsModal } from '../components/workout/ExerciseSettingsModal';
 import { ExerciseVolumeChart, RepsProgressionChart, WeightProgressionChart } from '../components/analytics/Charts';
+import { RankBadge } from '../components/analytics/RankBadge';
 import { useAppStore } from '../store/useAppStore';
 import { computeExerciseSummaries } from '../lib/analytics-engine';
 import { isExerciseSharedAcrossGyms, resolveProgressionGymKey } from '../lib/gym-scope';
+import { computeExerciseRank, formatNextRankHint, isRankSupportedExercise } from '../lib/strength-ranks';
 import {
   formatDateTime,
   formatSetsInline,
@@ -110,6 +112,21 @@ export const ExerciseDetailPage: React.FC = () => {
   const best1Rm = exPrs.filter((p) => p.record_type === 'estimated_1rm').sort((a, b) => b.value - a.value)[0];
   const bestVol = exPrs.filter((p) => p.record_type === 'max_volume').sort((a, b) => b.value - a.value)[0];
 
+  const exerciseRank =
+    preferences?.ranks_enabled !== false &&
+    preferences?.bodyweight_kg &&
+    isRankSupportedExercise(exercise.id) &&
+    best1Rm
+      ? computeExerciseRank({
+          exerciseId: exercise.id,
+          bestWeightKg: bestWeight?.weight_kg ?? bestWeight?.value ?? 0,
+          bestReps: bestWeight?.reps ?? 1,
+          bodyweightKg: preferences.bodyweight_kg,
+          sex: preferences.bodyweight_sex ?? 'male',
+          explicitEstimated1RmKg: best1Rm.value,
+        })
+      : null;
+
   return (
     <div className="space-y-6 animate-fade-up">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -197,6 +214,42 @@ export const ExerciseDetailPage: React.FC = () => {
           )}
         </div>
       </Card>
+
+      {/* Strength Rank Badge Card (standardized free-weight & bodyweight lifts) */}
+      {exerciseRank && (
+        <Card className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center gap-4 border-[rgba(200,241,53,0.22)]">
+          <div className="flex items-center gap-3.5 flex-1 min-w-0">
+            <RankBadge tier={exerciseRank.tier} size="md" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-display text-lg font-bold" style={{ color: exerciseRank.tier.accentHex }}>
+                  {exerciseRank.tier.name}
+                </span>
+                <Badge variant="muted">{exerciseRank.topPercentLabel}</Badge>
+              </div>
+              <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                Est. 1RM {formatWeight(exerciseRank.estimated1RmKg, unit)} ({exerciseRank.bwRatio}× BW) • ~{exerciseRank.percentile}th percentile vs. trained lifters
+              </div>
+              <div className="text-[11px] text-[var(--text-dim)]">{formatNextRankHint(exerciseRank, unit)}</div>
+            </div>
+          </div>
+          <div className="sm:w-44 space-y-1 shrink-0">
+            <div className="flex justify-between text-[10px] text-[var(--text-dim)]">
+              <span>{exerciseRank.nextTier ? exerciseRank.nextTier.name : 'Max'}</span>
+              <span className="tabular-nums font-bold">{exerciseRank.progressToNextPct}%</span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-[var(--surface-2)] overflow-hidden">
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${exerciseRank.progressToNextPct}%`,
+                  backgroundColor: exerciseRank.tier.accentHex,
+                }}
+              />
+            </div>
+          </div>
+        </Card>
+      )}
 
       {/* Personal Bests Row */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

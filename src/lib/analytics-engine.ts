@@ -374,7 +374,10 @@ export function computeMonthlyConsistency(
   return res;
 }
 
-export function computeWorkoutStreak(sessions: WorkoutSession[]): number {
+export function computeWorkoutStreak(
+  sessions: WorkoutSession[],
+  defaultRestWeekdays: number[] = []
+): number {
   const active = sessions
     .filter(
       (s) =>
@@ -386,33 +389,72 @@ export function computeWorkoutStreak(sessions: WorkoutSession[]): number {
 
   if (active.length === 0) return 0;
 
-  // Map calendar day timestamp -> whether a real workout was completed that day
-  const dayMap = new Map<number, { hasWorkout: boolean; hasRest: boolean }>();
+  // Map local calendar day key -> whether a workout or rest day was logged
+  const dayKey = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  const dayMap = new Map<string, { hasWorkout: boolean; hasRest: boolean; ms: number }>();
   for (const s of active) {
     const d = new Date(s.completed_at!);
-    const key = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    const entry = dayMap.get(key) ?? { hasWorkout: false, hasRest: false };
+    const k = dayKey(d);
+    const ms = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const entry = dayMap.get(k) ?? { hasWorkout: false, hasRest: false, ms };
     if (s.workout_type === 'workout') entry.hasWorkout = true;
     else entry.hasRest = true;
-    dayMap.set(key, entry);
+    dayMap.set(k, entry);
   }
 
-  const uniqueDays = Array.from(dayMap.keys()).sort((a, b) => b - a);
+  // When user configured explicit default rest weekdays (e.g. Sat=6, Sun=0),
+  // walk back day-by-day bridging configured rest weekdays AND manually logged rest days.
+  // Bonus workouts completed ON a default rest day count toward the streak!
+  if (defaultRestWeekdays.length > 0) {
+    const restSet = new Set(defaultRestWeekdays);
+    const earliestMs = Math.min(...Array.from(dayMap.values()).map((v) => v.ms));
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const todayKey = dayKey(today);
+
+    // If today has neither a workout nor logged rest yet, start from yesterday
+    // so the streak stays alive during the day before lifting.
+    let cursor = new Date(today);
+    if (!dayMap.has(todayKey)) {
+      cursor.setDate(cursor.getDate() - 1);
+    }
+
+    let streakWorkouts = 0;
+    let safety = 0;
+    while (cursor.getTime() >= earliestMs && safety < 3660) {
+      safety += 1;
+      const k = dayKey(cursor);
+      const entry = dayMap.get(k);
+      if (entry?.hasWorkout) {
+        streakWorkouts += 1;
+      } else if (entry?.hasRest || restSet.has(cursor.getDay())) {
+        // Scheduled default rest day or logged rest day bridges streak cleanly
+      } else {
+        break;
+      }
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return streakWorkouts;
+  }
+
+  // Legacy fallback (no default rest weekdays configured): bridge up to 2 consecutive off-days
+  const uniqueDays = Array.from(dayMap.values())
+    .map((v) => v.ms)
+    .sort((a, b) => b - a);
+  const byMs = new Map(Array.from(dayMap.values()).map((v) => [v.ms, v]));
 
   const today = new Date();
   const todayMs = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
   const diffFromToday = Math.round((todayMs - uniqueDays[0]) / 86_400_000);
-
-  // Allow up to 2 consecutive unlogged rest days (e.g., Sat & Sun off between Fri and Mon = gap 3)
   if (diffFromToday > 3) return 0;
 
-  let streakWorkouts = dayMap.get(uniqueDays[0])?.hasWorkout ? 1 : 0;
+  let streakWorkouts = byMs.get(uniqueDays[0])?.hasWorkout ? 1 : 0;
   for (let i = 1; i < uniqueDays.length; i++) {
     const gapDays = Math.round((uniqueDays[i - 1] - uniqueDays[i]) / 86_400_000);
-    // Any gap <= 3 days bridges 2 off-days (e.g., Fri -> Mon or Sat/Sun off);
-    // logged rest days naturally sit inside uniqueDays so they bridge recovery breaks without inflating the workout count.
     if (gapDays <= 3) {
-      if (dayMap.get(uniqueDays[i])?.hasWorkout) {
+      if (byMs.get(uniqueDays[i])?.hasWorkout) {
         streakWorkouts += 1;
       }
     } else {

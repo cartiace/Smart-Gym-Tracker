@@ -21,6 +21,8 @@ import {
   Sparkles,
   AlertTriangle,
   Loader2,
+  Flame,
+  X,
 } from 'lucide-react';
 import type {
   CompletedExercise,
@@ -84,6 +86,8 @@ interface ExerciseCardProps {
   onUpdateSet: (setId: string, patch: Partial<Pick<CompletedSet, 'weight_kg' | 'reps' | 'is_completed' | 'is_skipped' | 'effort'>>) => void;
   onAddSet: (completedExerciseId: string) => void;
   onRemoveSet: (setId: string) => void;
+  onGenerateWarmups?: (completedExerciseId: string, workingWeightKg: number) => void;
+  onClearWarmups?: (completedExerciseId: string) => void;
   onCopyPreviousSet: (set: CompletedSet, prevSet: Pick<CompletedSet, 'weight_kg' | 'reps'>) => void;
   onUpdateNotes: (completedExerciseId: string, notes: string) => void;
   onToggleSkipExercise: (completedExerciseId: string, currentlySkipped: boolean) => void;
@@ -119,6 +123,8 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
   onUpdateSet,
   onAddSet,
   onRemoveSet,
+  onGenerateWarmups,
+  onClearWarmups,
   onCopyPreviousSet,
   onUpdateNotes,
   onToggleSkipExercise,
@@ -622,41 +628,56 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
             <span className="w-8" />
           </div>
 
-          {exercise.sets.map((set, sIdx) => {
-            const prevSet = sIdx > 0 ? exercise.sets[sIdx - 1] : undefined;
-            const prevWorkoutSet = previousBySetNumber.get(set.set_number);
-            const hasCompletedPrevWorkoutSet = Boolean(
-              prevWorkoutSet && !prevWorkoutSet.is_skipped && prevWorkoutSet.is_completed !== false
-            );
-            const prevDiffers =
-              hasCompletedPrevWorkoutSet && prevWorkoutSet
-                ? Math.abs(roundWeight(set.weight_kg - prevWorkoutSet.weight_kg)) >= 0.05 ||
-                  set.reps !== prevWorkoutSet.reps
-                : false;
-            const setDelta =
-              set.is_completed && hasCompletedPrevWorkoutSet && prevWorkoutSet
-                ? compareSetWithPrevious(set, prevWorkoutSet, unit)
-                : null;
-            const displayW = kgToDisplay(set.weight_kg, unit);
-            const rowDone = set.is_completed;
-            const rowSkipped = set.is_skipped;
+          {(() => {
+            let workingCounter = 0;
+            return exercise.sets.map((set, sIdx) => {
+              const isWarmup = Boolean(set.is_warmup);
+              if (!isWarmup) workingCounter += 1;
+              const displaySetNum = isWarmup ? 'W' : String(workingCounter);
+              const prevSet = sIdx > 0 && !exercise.sets[sIdx - 1].is_warmup ? exercise.sets[sIdx - 1] : undefined;
+              const prevWorkoutSet = !isWarmup ? previousBySetNumber.get(workingCounter) : undefined;
+              const hasCompletedPrevWorkoutSet = Boolean(
+                prevWorkoutSet && !prevWorkoutSet.is_skipped && prevWorkoutSet.is_completed !== false
+              );
+              const prevDiffers =
+                hasCompletedPrevWorkoutSet && prevWorkoutSet
+                  ? Math.abs(roundWeight(set.weight_kg - prevWorkoutSet.weight_kg)) >= 0.05 ||
+                    set.reps !== prevWorkoutSet.reps
+                  : false;
+              const setDelta =
+                !isWarmup && set.is_completed && hasCompletedPrevWorkoutSet && prevWorkoutSet
+                  ? compareSetWithPrevious(set, prevWorkoutSet, unit)
+                  : null;
+              const displayW = kgToDisplay(set.weight_kg, unit);
+              const rowDone = set.is_completed;
+              const rowSkipped = set.is_skipped;
 
-            return (
-              <div
-                key={set.id}
-                className={cn(
-                  'rounded-xl border transition-all overflow-hidden',
-                  rowDone
-                    ? 'bg-[var(--accent-soft)] border-[rgba(200,241,53,0.3)]'
-                    : rowSkipped
-                    ? 'bg-[var(--surface-2)]/40 border-dashed border-[var(--border)] opacity-60'
-                    : 'bg-[var(--surface-2)] border-[var(--border)]'
-                )}
-              >
-                <div className="grid grid-cols-[2.2rem_1fr_1fr_auto_auto] gap-2 items-center p-1.5">
-                  <div className="text-center font-display text-sm font-bold tabular-nums text-[var(--text-muted)]">
-                    {set.set_number}
-                  </div>
+              return (
+                <div
+                  key={set.id}
+                  className={cn(
+                    'rounded-xl border transition-all overflow-hidden',
+                    isWarmup
+                      ? rowDone
+                        ? 'bg-[rgba(245,158,11,0.12)] border-[rgba(245,158,11,0.35)]'
+                        : 'bg-[var(--surface-2)]/65 border-dashed border-[var(--border-strong)]'
+                      : rowDone
+                      ? 'bg-[var(--accent-soft)] border-[rgba(200,241,53,0.3)]'
+                      : rowSkipped
+                      ? 'bg-[var(--surface-2)]/40 border-dashed border-[var(--border)] opacity-60'
+                      : 'bg-[var(--surface-2)] border-[var(--border)]'
+                  )}
+                >
+                  <div className="grid grid-cols-[2.2rem_1fr_1fr_auto_auto] gap-2 items-center p-1.5">
+                    <div
+                      className={cn(
+                        'text-center font-display text-sm font-bold tabular-nums',
+                        isWarmup ? 'text-[var(--warning)]' : 'text-[var(--text-muted)]'
+                      )}
+                      title={isWarmup ? 'Warm-up set (excluded from progression & PRs)' : undefined}
+                    >
+                      {displaySetNum}
+                    </div>
 
                   {/* Weight input */}
                   <input
@@ -755,7 +776,11 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
                 </div>
 
                 {/* Per-set previous workout reference & optional effort tag */}
-                {(previousSets.length > 0 || (rowDone && (offlineSuggestionsEnabled || aiCoachEnabled))) && (
+                {isWarmup ? (
+                  <div className="px-2.5 py-0.5 border-t border-[var(--border)]/60 text-[10px] text-[var(--warning)]/90 flex items-center gap-1">
+                    <Flame className="h-3 w-3" /> Warm-up — excluded from progression &amp; PRs
+                  </div>
+                ) : (previousSets.length > 0 || (rowDone && (offlineSuggestionsEnabled || aiCoachEnabled))) && (
                   <div className="px-2.5 py-1 border-t border-[var(--border)]/70 flex items-center justify-between gap-2 text-[11px] leading-tight">
                     <span className="text-[var(--text-muted)] tabular-nums truncate">
                       {previousSets.length > 0 ? (
@@ -844,16 +869,44 @@ export const ExerciseCard: React.FC<ExerciseCardProps> = ({
                 )}
               </div>
             );
-          })}
+          });
+          })()}
 
-          <div className="pt-1 flex items-center gap-2">
+          <div className="pt-1 flex items-center gap-2 flex-wrap">
             <button
               type="button"
               onClick={() => onAddSet(exercise.id)}
-              className="flex-1 h-10 rounded-xl bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-dashed border-[var(--border-strong)] text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              className="flex-1 min-w-[120px] h-10 rounded-xl bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] border border-dashed border-[var(--border-strong)] text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
             >
               <Plus className="h-4 w-4" /> Add Set
             </button>
+            {onGenerateWarmups && (
+              exercise.sets.some((s) => s.is_warmup) ? (
+                onClearWarmups && (
+                  <button
+                    type="button"
+                    onClick={() => onClearWarmups(exercise.id)}
+                    className="h-10 px-3 rounded-xl bg-[var(--surface-2)] hover:bg-[rgba(239,68,68,0.1)] border border-[var(--border)] text-xs font-semibold text-[var(--text-muted)] hover:text-[#f87171] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" /> Clear Warm-Ups
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const firstWorkingW =
+                      exercise.sets.find((s) => !s.is_warmup && s.weight_kg > 0)?.weight_kg ??
+                      effectiveProg.current_target_weight_kg ??
+                      0;
+                    onGenerateWarmups(exercise.id, firstWorkingW);
+                  }}
+                  className="h-10 px-3 rounded-xl bg-[var(--surface-2)] hover:bg-[rgba(245,158,11,0.12)] border border-[var(--border)] text-xs font-semibold text-[var(--warning)] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Flame className="h-3.5 w-3.5" /> Warm-Up
+                </button>
+              )
+            )}
           </div>
         </div>
       )}
