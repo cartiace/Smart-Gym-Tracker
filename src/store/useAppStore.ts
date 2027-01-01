@@ -17,6 +17,7 @@ import type {
   WorkoutTemplate,
 } from '../types/domain';
 import { loadUserBundle } from '../db/repository';
+import type { AvailableUpdateInfo } from '../lib/app-updates';
 
 export interface ToastMessage {
   id: string;
@@ -50,9 +51,11 @@ interface AppState {
   activeSession: HydratedWorkoutSession | null;
 
   toasts: ToastMessage[];
+  availableUpdate: AvailableUpdateInfo | null;
 
   navigate: (route: AppRoute, opts?: { exerciseId?: string | null; sessionId?: string | null }) => void;
   setCompletionResult: (result: WorkoutCompletionResult | null) => void;
+  setAvailableUpdate: (update: AvailableUpdateInfo | null) => void;
   refresh: (userId?: string) => Promise<void>;
   resetForSignOut: () => void;
   toast: (t: Omit<ToastMessage, 'id'>) => void;
@@ -84,6 +87,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeSession: null,
 
   toasts: [],
+  availableUpdate: null,
 
   navigate: (route, opts) => {
     set({
@@ -97,6 +101,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setCompletionResult: (result) => set({ activeWorkoutCompletion: result }),
+  setAvailableUpdate: (update) => set({ availableUpdate: update }),
 
   refresh: async (overrideUserId) => {
     const uid = overrideUserId ?? get().userId;

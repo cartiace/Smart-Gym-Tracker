@@ -24,6 +24,8 @@ import {
   CalendarPlus,
   Award,
   Scale,
+  DownloadCloud,
+  RefreshCw,
 } from 'lucide-react';
 import { Card, Button, Input, Label, Select, Switch, Badge, ConfirmDialog } from '../components/ui/primitives';
 import { useAppStore } from '../store/useAppStore';
@@ -44,6 +46,7 @@ import {
   updateUserPreferences,
 } from '../db/repository';
 import { clearAiApiKey, DEFAULT_AI_MODELS, getAiApiKey, setAiApiKey } from '../lib/ai-coach';
+import { APP_VERSION, checkForAppUpdate } from '../lib/app-updates';
 import { generateWorkoutCalendarIcs, toLocalDateKey, WEEKDAY_LABELS } from '../lib/calendar-ics';
 import { TRAINING_GOAL_LIST, TRAINING_GOAL_PRESETS } from '../lib/training-goals';
 import { displayToKg, formatShortDate, formatWeight, kgToDisplay } from '../lib/utils';
@@ -61,7 +64,7 @@ export const ProfilePage: React.FC = () => {
     signOut,
     renameCurrentUser,
   } = useAuthStore();
-  const { preferences, gyms, sessions, templates, days, refresh, resetForSignOut, toast } = useAppStore();
+  const { preferences, gyms, sessions, templates, days, refresh, resetForSignOut, toast, setAvailableUpdate } = useAppStore();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const unit: WeightUnit = preferences?.weight_unit ?? 'kg';
@@ -83,6 +86,7 @@ export const ProfilePage: React.FC = () => {
   const [aiProxyUrl, setAiProxyUrl] = useState(preferences?.ai_proxy_url ?? '');
   const [aiKeyDraft, setAiKeyDraft] = useState(() => (currentUser ? getAiApiKey(currentUser.id) : ''));
   const [bwInput, setBwInput] = useState('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [exportingSheet, setExportingSheet] = useState(false);
 
@@ -131,6 +135,8 @@ export const ProfilePage: React.FC = () => {
     default_rest_weekdays: number[];
     ranks_enabled: boolean;
     bodyweight_sex: ReferenceSex;
+    auto_check_updates: boolean;
+    skipped_update_version: string | null;
   }>) => {
     const nextUnit = patch?.weight_unit ?? unit;
     const incKg = displayToKg(Number(incDisplay), unit);
@@ -154,6 +160,11 @@ export const ProfilePage: React.FC = () => {
       default_rest_weekdays: patch?.default_rest_weekdays ?? (preferences.default_rest_weekdays ?? []),
       ranks_enabled: patch?.ranks_enabled ?? (preferences.ranks_enabled !== false),
       bodyweight_sex: patch?.bodyweight_sex ?? (preferences.bodyweight_sex ?? 'male'),
+      auto_check_updates: patch?.auto_check_updates ?? (preferences.auto_check_updates !== false),
+      skipped_update_version:
+        patch && 'skipped_update_version' in patch
+          ? patch.skipped_update_version
+          : (preferences.skipped_update_version ?? null),
     });
 
     if (!parsed.success) {
@@ -515,6 +526,73 @@ export const ProfilePage: React.FC = () => {
               })}
             </div>
           </div>
+        </div>
+      </Card>
+
+      {/* App Updates */}
+      <Card className="p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h2 className="font-display text-base font-bold text-[var(--text)] flex items-center gap-2">
+            <DownloadCloud className="h-4.5 w-4.5 text-[var(--accent)]" /> App Updates
+          </h2>
+          <Badge variant="muted">Current: v{APP_VERSION}</Badge>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+          <div>
+            <div className="text-sm font-semibold text-[var(--text)]">Notify on app open</div>
+            <div className="text-xs text-[var(--text-muted)]">
+              Checks GitHub Releases on launch and shows Update / Close / Skip when a newer version is available.
+            </div>
+          </div>
+          <Switch
+            checked={preferences.auto_check_updates !== false}
+            onCheckedChange={(val) => handleSavePrefs({ auto_check_updates: val })}
+            ariaLabel="Toggle automatic update notifications"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={checkingUpdate}
+            onClick={async () => {
+              setCheckingUpdate(true);
+              try {
+                const res = await checkForAppUpdate();
+                if (res.status === 'update_available' && res.update) {
+                  setAvailableUpdate(res.update);
+                } else if (res.status === 'up_to_date') {
+                  toast({
+                    title: `You're up to date (v${APP_VERSION})`,
+                    description: 'No newer release found on GitHub.',
+                    variant: 'success',
+                  });
+                } else {
+                  toast({
+                    title: 'Could not check for updates',
+                    description: res.errorMessage || 'Check your internet connection and try again.',
+                    variant: 'error',
+                  });
+                }
+              } finally {
+                setCheckingUpdate(false);
+              }
+            }}
+          >
+            <RefreshCw className={`h-4 w-4 ${checkingUpdate ? 'animate-spin' : ''}`} />
+            {checkingUpdate ? 'Checking…' : 'Check for Updates'}
+          </Button>
+          {preferences.skipped_update_version && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => handleSavePrefs({ skipped_update_version: null })}
+            >
+              Reset skipped (v{preferences.skipped_update_version})
+            </Button>
+          )}
         </div>
       </Card>
 

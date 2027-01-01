@@ -87,6 +87,8 @@ export const preferencesSchema = z
     bodyweight_sex: z.enum(['male', 'female', 'unisex']).optional(),
     bodyweight_kg: z.coerce.number().min(20).max(400).nullable().optional(),
     bodyweight_log: z.array(z.any()).optional(),
+    auto_check_updates: z.boolean().optional(),
+    skipped_update_version: z.string().trim().max(40).nullable().optional(),
   })
   .refine((data) => data.default_max_reps >= data.default_min_reps, {
     message: 'Maximum reps must be greater than or equal to minimum reps',

@@ -115,6 +115,9 @@ export interface UserPreferences {
   bodyweight_sex?: ReferenceSex;
   bodyweight_kg?: number | null;
   bodyweight_log?: BodyweightEntry[];
+  /** In-app GitHub Releases update checker */
+  auto_check_updates?: boolean;
+  skipped_update_version?: string | null;
   updated_at: string;
 }
 

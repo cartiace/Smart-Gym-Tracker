@@ -71,6 +71,8 @@ const DEFAULT_PREFS_VALUES = {
   bodyweight_sex: 'male' as const,
   bodyweight_kg: null as number | null,
   bodyweight_log: [] as Array<{ id: string; weight_kg: number; recorded_at: string; notes?: string }>,
+  auto_check_updates: true,
+  skipped_update_version: null as string | null,
 };
 
 // ---------------- AUTH & PROFILES ----------------

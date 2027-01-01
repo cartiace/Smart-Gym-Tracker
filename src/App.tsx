@@ -1,7 +1,10 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AppShell } from './components/layout/AppShell';
 import { RestTimerBar } from './components/layout/RestTimerBar';
+import { UpdateModal } from './components/layout/UpdateModal';
 import { ToastContainer } from './components/ui/primitives';
+import { updateUserPreferences } from './db/repository';
+import { checkForAppUpdate } from './lib/app-updates';
 import { AuthPage } from './pages/AuthPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { WorkoutsPage } from './pages/WorkoutsPage';
@@ -17,7 +20,18 @@ import { Zap } from 'lucide-react';
 
 export const App: React.FC = () => {
   const { currentUser, initialized, initialize } = useAuthStore();
-  const { route, preferences, hydrated, refresh, toasts, dismissToast } = useAppStore();
+  const {
+    route,
+    preferences,
+    hydrated,
+    refresh,
+    toasts,
+    dismissToast,
+    availableUpdate,
+    setAvailableUpdate,
+    toast,
+  } = useAppStore();
+  const checkedUpdateRef = useRef(false);
 
   useEffect(() => {
     initialize();
@@ -49,6 +63,20 @@ export const App: React.FC = () => {
       return () => mql.removeEventListener('change', handler);
     }
   }, [preferences?.theme]);
+
+  // Check GitHub Releases once per app launch if enabled (fails silently when offline)
+  useEffect(() => {
+    if (!currentUser || !hydrated || !preferences || checkedUpdateRef.current) return;
+    if (preferences.auto_check_updates === false) return;
+    if (route === 'active-workout') return;
+    checkedUpdateRef.current = true;
+
+    void checkForAppUpdate().then((res) => {
+      if (res.status !== 'update_available' || !res.update) return;
+      if (preferences.skipped_update_version === res.update.version) return;
+      setAvailableUpdate(res.update);
+    });
+  }, [currentUser, hydrated, preferences, route, setAvailableUpdate]);
 
   if (!initialized || (currentUser && !hydrated)) {
     return (
@@ -99,6 +127,20 @@ export const App: React.FC = () => {
     <>
       <AppShell>{renderPage()}</AppShell>
       {route !== 'active-workout' && <RestTimerBar />}
+      <UpdateModal
+        update={availableUpdate}
+        onClose={() => setAvailableUpdate(null)}
+        onSkip={async (version) => {
+          setAvailableUpdate(null);
+          if (!currentUser) return;
+          await updateUserPreferences(currentUser.id, { skipped_update_version: version });
+          await refresh();
+          toast({
+            title: `Skipped v${version}`,
+            description: 'You will still be notified when a newer version is released.',
+          });
+        }}
+      />
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </>
   );
